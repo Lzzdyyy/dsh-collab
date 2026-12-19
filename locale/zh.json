@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH 协作",
+    "description": "在「设置 → 多agent团队」连接团队，手动选择参与的会话。从对话顶部编辑角色与权限、管理任务与讨论、查看建议型工作区锁。",
+    "detail": "docs/DETAIL.md"
+  }
+}

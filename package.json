@@ -1,0 +1,22 @@
+{
+  "name": "@local/dsh-collab",
+  "version": "0.2.0",
+  "private": true,
+  "license": "MIT",
+  "repository": { "type": "git", "url": "https://github.com/Lzzdyyy/dsh-collab.git" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "type": "module",
+  "description": "Lightweight local collaboration tools for independent DSH instances.",
+  "engines": { "dsh": "^0.3.0-rc.1" },
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "setup.js", "directories.js", "web.js", "store.js", "collaboration.js", "dispatcher.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-settings"] }
+  }
+}

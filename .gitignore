@@ -1,0 +1,18 @@
+node_modules/
+.tmp-*/
+.env
+.env.*
+*.log
+*.tgz
+.DS_Store
+Thumbs.db
+
+# Local Host data, team snapshots, backups and transaction locks
+.dsh/
+.dsh-collab/
+test-profile/
+live-collab-team/
+state.json
+state.before-*.json
+.state-write-lock/
+*.tmp
