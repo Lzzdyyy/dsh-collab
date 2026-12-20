@@ -1,6 +1,7 @@
 import { createCollaboration } from './collaboration.js';
 import { createInboxDispatcher } from './dispatcher.js';
 import { teamRoute } from './web.js';
+import { rememberLocalTeam } from './setup.js';
 import { stat } from 'node:fs/promises';
 
 function jsonValue(value, location = 'tool output') {
@@ -224,6 +225,9 @@ export function apply(ctx, config = {}) {
     && scope.instanceId === config.instanceId;
   const collab = createCollaboration({ ...config, enrolledSessionIds: bound ? config.enrolledSessionIds : [] },
     { workspaceRegistry, agentLoop, agents });
+  // Backfill existing custom-folder connections, including profiles created
+  // before local discovery was indexed. Never enroll sessions or block startup.
+  if (collab.configured) void rememberLocalTeam(config.teamDir, { teamId: config.teamId === undefined ? 'default' : config.teamId });
   const disposers = [];
   let dispatcher, stopped = false, ready = false, starting;
   let retired = false;

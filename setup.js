@@ -1,13 +1,15 @@
-import { access, lstat, mkdir, opendir, readdir, realpath, stat } from 'node:fs/promises';
+import { access, lstat, mkdir, opendir, readdir, realpath, stat, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { CollabError, TeamStore, requireIdleWorkspace } from './store.js';
 import { directoryActions } from './directories.js';
 
 const idPattern = /^[a-zA-Z0-9._-]{1,80}$/;
 const wizardDir = /^team-[0-9a-f-]{36}$/;
+const defaultRoot = () => path.join(os.homedir(), '.dsh-collab', 'teams');
+const knownDirectory = root => path.join(root, '.known-teams');
 const fail = (code, message) => { throw new CollabError(code, message); };
 const coordinates = config => Boolean(config.teamDir || config.teamId);
 function directory(value) {
@@ -23,6 +25,26 @@ function name(value) {
 }
 async function exists(file) {
   try { await lstat(file); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; }
+}
+
+// Discovery is a local convenience, never authorization to join. Use one small
+// atomic record per path so independent Hosts cannot overwrite each other's list.
+// A failed index write must not turn a successful profile save into a failure.
+export async function rememberLocalTeam(teamDir, { root = defaultRoot(), teamId } = {}) {
+  let temporary;
+  try {
+    const store = await TeamStore.openExisting(directory(teamDir));
+    if (teamId !== undefined && store.teamId !== teamId) return;
+    const target = await realpath(store.dir);
+    const dir = knownDirectory(directory(root));
+    const key = createHash('sha256').update(process.platform === 'win32' ? target.toLowerCase() : target).digest('hex');
+    await mkdir(dir, { recursive: true });
+    temporary = path.join(dir, `${key}.${randomUUID()}.tmp`);
+    await writeFile(temporary, JSON.stringify({ teamDir: target }), { flag: 'wx', mode: 0o600 });
+    await rename(temporary, path.join(dir, `${key}.json`));
+  } catch {} finally {
+    if (temporary) await rm(temporary, { force: true }).catch(() => {});
+  }
 }
 
 // Resolve existing ancestors first, including junctions, before creating even
@@ -54,7 +76,7 @@ async function project(value) {
 
 // root is deliberately independent of DSH_HOME: sibling instances on this user
 // account discover the same teams without modifying their individual profiles.
-export function createSetup({ ctx, config = {}, collab, root = path.join(os.homedir(), '.dsh-collab', 'teams'), fromEnv = false }) {
+export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fromEnv = false }) {
   config = config && typeof config === 'object' && !Array.isArray(config) ? config : {};
   root = directory(root);
   const defaultDir = path.join(root, `team-${randomUUID()}`);
@@ -126,22 +148,39 @@ export function createSetup({ ctx, config = {}, collab, root = path.join(os.home
   }
   async function localTeams() {
     const teams = [];
-    let handle;
-    try {
-      handle = await opendir(root);
-      let scanned = 0;
-      for await (const item of handle) {
-        if (++scanned > 100) break;
-        if (!item.isDirectory() || !wizardDir.test(item.name)) continue;
-        const teamDir = path.join(root, item.name);
-        try {
-          const store = await TeamStore.openExisting(teamDir);
-          const { teamName } = await store.read({ existingOnly: true });
-          teams.push({ teamDir, teamId: store.teamId, ...(teamName ? { teamName } : {}) });
-        } catch {}
-        if (teams.length >= 20) break;
-      }
-    } catch (error) { if (error.code !== 'ENOENT') return []; }
+    const seen = new Set();
+    async function add(teamDir) {
+      if (teams.length >= 20) return;
+      try {
+        const target = await realpath(directory(teamDir));
+        const key = process.platform === 'win32' ? target.toLowerCase() : target;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const store = await TeamStore.openExisting(target);
+        const { teamName } = await store.read({ existingOnly: true });
+        teams.push({ teamDir: target, teamId: store.teamId, ...(teamName ? { teamName } : {}) });
+      } catch {}
+    }
+    async function scan(dir, visit) {
+      try {
+        let scanned = 0;
+        for await (const item of await opendir(dir)) {
+          if (++scanned > 100 || teams.length >= 20) break;
+          await visit(item);
+        }
+      } catch {} // Missing or unreadable discovery hints never prevent manual join.
+    }
+    await scan(root, async item => {
+      if (item.isDirectory() && !item.name.startsWith('.')) await add(path.join(root, item.name));
+    });
+    await scan(knownDirectory(root), async item => {
+      if (!item.isFile() || !/^[a-f0-9]{64}\.json$/.test(item.name)) return;
+      try {
+        const file = path.join(knownDirectory(root), item.name);
+        if ((await lstat(file)).size > 4096) return;
+        await add(JSON.parse(await readFile(file, 'utf8')).teamDir);
+      } catch {}
+    });
     return teams;
   }
   async function status() {
@@ -223,6 +262,7 @@ export function createSetup({ ctx, config = {}, collab, root = path.join(os.home
     await access(target.dir, constants.W_OK);
     // No session auto-admission: rebind only a currently valid local selection.
     const result = await persist({ teamDir: target.dir, enrolledSessionIds: enrolledIds(), enrollmentScope: { ...enrollmentScope, teamDir: target.dir } }, true);
+    await rememberLocalTeam(target.dir, { root });
     return { ...result, teamDir: target.dir };
   }
   return async (body = {}, signal) => {
@@ -301,8 +341,10 @@ export function createSetup({ ctx, config = {}, collab, root = path.join(os.home
           return { changed: true };
         });
       }
-      return await persist({ teamDir: store.dir, teamId: store.teamId, instanceId, displayName, enrolledSessionIds: [],
+      const result = await persist({ teamDir: store.dir, teamId: store.teamId, instanceId, displayName, enrolledSessionIds: [],
         enrollmentScope: { teamDir: store.dir, teamId: store.teamId, instanceId } }, true);
+      await rememberLocalTeam(store.dir, { root });
+      return result;
     } catch (error) {
       if (!error.code) error.code = 'SETUP_FAILED';
       throw error;

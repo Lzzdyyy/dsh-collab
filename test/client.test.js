@@ -343,3 +343,18 @@ test('creation shows both defaults and routes a native pick only to the chosen p
   const request=requests.find(r=>r.action==='create');
   assert.equal(request.workDir,'C:\\game');assert.equal(request.teamDir,'');
 });
+
+test('local discovery suggests join without sending a mutation and preserves a manually pasted path on refresh',async t=>{
+  const {refresh,requests}=await selection(t,{settings:true,statusExtra:{configured:false,teamId:'',teamDir:'',localTeams:[{teamDir:'C:\\known-team',teamId:'known',teamName:'Known team'}]}});
+  let view=await refresh();
+  assert.equal(find(view,'select').props.value,'C:\\known-team');
+  assert.deepEqual(requests.map(r=>r.action),['status']);
+  const input=nodes(view).find(n=>n.type==='input'&&n.props.placeholder==='粘贴另一个实例复制的团队目录');
+  input.props.onChange({target:{value:'D:\\manually-pasted'}});
+  view=await refresh();
+  await find(view,'button','重新检查').props.onClick();view=await refresh();
+  assert.equal(nodes(view).find(n=>n.type==='input'&&n.props.placeholder==='粘贴另一个实例复制的团队目录').props.value,'D:\\manually-pasted');
+  find(view,'form').props.onSubmit({preventDefault(){}});await tick();
+  assert.equal(requests.find(r=>r.action==='join').teamDir,'D:\\manually-pasted');
+  assert.equal(requests.some(r=>r.action==='set_sessions'),false);
+});

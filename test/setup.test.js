@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createSetup } from '../setup.js';
+import { createSetup, rememberLocalTeam } from '../setup.js';
 import { TeamStore } from '../store.js';
 
 async function fixture(t) {
@@ -58,6 +58,65 @@ test('join infers team ID without modifying state; instances receive unique iden
   assert.equal(f.profile.value.teamId, original.teamId);
   assert.notEqual(f.profile.value.instanceId, original.instanceId);
   assert.equal(await readFile(statePath, 'utf8'), before);
+});
+
+test('custom-folder creation is discoverable by another profile without joining or enrolling', async t => {
+  const f = await fixture(t);
+  const teamDir = path.join(f.dir, 'custom-team');
+  await f.setup()({ action: 'create', teamDir, teamName: 'Local project' });
+  const config = { ...f.profile.value };
+  const state = await readFile(path.join(teamDir, 'state.json'), 'utf8');
+  const calls = f.profile.calls;
+  const status = await f.setup()({ action: 'status' });
+  assert.deepEqual(status.localTeams, [{ teamDir, teamId: config.teamId, teamName: 'Local project' }]);
+  assert.equal(status.configured, false);
+  assert.deepEqual(status.enrolledSessionIds, []);
+  assert.equal(f.profile.calls, calls);
+  assert.equal(await readFile(path.join(teamDir, 'state.json'), 'utf8'), state);
+});
+
+test('existing configured custom teams and manually pasted joins backfill discovery', async t => {
+  const f = await fixture(t);
+  const teamDir = path.join(f.dir, 'existing');
+  const store = new TeamStore(teamDir, 'legacy');
+  await store.updateSnapshot(() => ({ changed: true }));
+  await rememberLocalTeam(teamDir, { root: f.root, teamId: 'wrong' });
+  assert.deepEqual((await f.setup()({ action: 'status' })).localTeams, []);
+  await rememberLocalTeam(teamDir, { root: f.root, teamId: 'legacy' });
+  assert.deepEqual((await f.setup()({ action: 'status' })).localTeams, [{ teamDir, teamId: 'legacy' }]);
+  const pasted = path.join(f.dir, 'pasted');
+  await new TeamStore(pasted, 'pasted').updateSnapshot(() => ({ changed: true }));
+  await f.setup()({ action: 'join', teamDir: pasted });
+  assert.ok((await f.setup()({ action: 'status' })).localTeams.some(row => row.teamDir === pasted));
+});
+
+test('independent hosts retain concurrent discovery entries and never publish invalid directories', async t => {
+  const f = await fixture(t);
+  const paths = [path.join(f.dir, 'host-a'), path.join(f.dir, 'host-b')];
+  await Promise.all(paths.map((dir, i) => new TeamStore(dir, `team-${i}`).updateSnapshot(() => ({ changed: true }))));
+  await Promise.all([...paths, path.join(f.dir, 'missing')].map(teamDir => rememberLocalTeam(teamDir, { root: f.root })));
+  assert.deepEqual((await f.setup()({ action: 'status' })).localTeams.map(row => row.teamDir).sort(), paths.sort());
+  assert.equal((await readdir(path.join(f.root, '.known-teams'))).length, 2);
+});
+
+test('discovery validates stale and corrupt hints, deduplicates default folders, and tolerates index failures', async t => {
+  const f = await fixture(t);
+  await f.setup()({ action: 'create' });
+  const config = { ...f.profile.value };
+  assert.equal((await f.setup()({ action: 'status' })).localTeams.length, 1);
+  const index = path.join(f.root, '.known-teams');
+  await writeFile(path.join(index, 'a'.repeat(64) + '.json'), '{bad');
+  await writeFile(path.join(config.teamDir, 'state.json'), '{}');
+  assert.deepEqual((await f.setup()({ action: 'status' })).localTeams, []);
+  await rememberLocalTeam(path.join(f.dir, 'missing'), { root: f.root });
+  const blockedRoot = path.join(f.dir, 'blocked');
+  await writeFile(blockedRoot, 'not a directory');
+  f.profile.value = {};
+  const custom = path.join(f.dir, 'still-works');
+  const workDir = path.join(f.dir, 'project');
+  await mkdir(workDir);
+  await createSetup({ root: blockedRoot, ctx: { fiber: { entry: {} }, get: () => ({ edit: async (_, change) => { f.profile.value = change(f.profile.value); } }) } })({ action: 'create', teamDir: custom, workDir });
+  assert.equal(f.profile.value.teamDir, custom);
 });
 
 test('disconnect requires exact confirmation, retains history and stable instance identity', async t => {
