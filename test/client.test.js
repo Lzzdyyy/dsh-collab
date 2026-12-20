@@ -14,7 +14,7 @@ const find = (tree,type,label) => {
 };
 let imports=0;
 
-async function mount(t) {
+async function mount(t,{respond,selfExtra={},peerExtra={}}={}) {
   let plugin,locale,slot,position,effects,states=[];
   const originalWindow=globalThis.window,originalFetch=globalThis.fetch;
   t.after(()=>{globalThis.fetch=originalFetch;if(originalWindow===undefined)delete globalThis.window;else globalThis.window=originalWindow;});
@@ -29,17 +29,19 @@ async function mount(t) {
   };
   plugin.factory(()=>react).apply({effect:fn=>fn(),locale:{register:(_,v)=>{locale=v.zh;},bind:()=>k=>{assert.ok(locale[k],`missing translation: ${k}`);return locale[k];}},
     slots:{inject:(_,fn)=>fn(),register:({name},render)=>{if(name==='conversation.view')slot=render;}}});
-  const self={memberId:'lead:session-AAA',agentId:'session-AAA',instanceId:'lead',displayName:'主实例',localProject:'本地工程',localConversation:'私有标题',online:true};
-  const peer={memberId:'peer:session-BBB',agentId:'session-BBB',instanceId:'peer',displayName:'主实例',projectName:'游戏',conversationName:'关卡',online:false,access:'review'};
+  const self={memberId:'lead:session-AAA',agentId:'session-AAA',instanceId:'lead',displayName:'主实例',localProject:'本地工程',localConversation:'私有标题',online:true,...selfExtra};
+  const peer={memberId:'peer:session-BBB',agentId:'session-BBB',instanceId:'peer',displayName:'主实例',projectName:'游戏',conversationName:'关卡',online:false,access:'review',...peerExtra};
   const requests=[];
   globalThis.fetch=async(_,opt)=>{
     const request=JSON.parse(opt.body),args=request.args;
     requests.push(request);
-    const value=request.action==='status'?{configured:true,generation:'g',localTeams:[],instanceId:'lead',enrolledSessionIds:[self.agentId]}:
+    const custom=respond?.(request,{self,peer});
+    if(custom?.error)return {status:200,json:async()=>({ok:false,code:custom.error})};
+    const value=custom??(request.action==='status'?{configured:true,generation:'g',localTeams:[],instanceId:'lead',enrolledSessionIds:[self.agentId]}:
       request.action==='edit_member'?{member:{...self,displayName:args.displayName,localConversation:undefined,localProject:undefined}}:
       request.tool==='team_find'?{members:[peer,self],self,member:self,total:2,architecture:null}:
       request.tool==='team_task'?{tasks:[{id:'task1',title:'关卡审查',ownerAgentId:peer.agentId,ownerInstanceId:peer.instanceId,status:'pending'}],total:1}:
-      {threads:[],total:0};
+      {threads:[],total:0});
     return {status:200,json:async()=>({ok:true,value})};
   };
   async function render(component){
@@ -87,6 +89,67 @@ test('conversation slot: rename, filter, assign and invite keep labels separate 
   assert.match(text(view),/游戏 \/ 关卡/);
   assert.equal(requests.filter(r=>r.args?.operationId).length,1);
   assert.equal(requests.filter(r=>r.action==='list_sessions').length,0,'board must not enumerate local conversations');
+});
+
+const labelled=(view,label,type)=>find(nodes(view).find(n=>n.type==='label'&&text(n).startsWith(label)),type);
+
+test('member activity distinguishes generating, idle, offline and unknown',async t=>{
+  const {refresh}=await mount(t,{selfExtra:{activity:'generating'},peerExtra:{online:true,activity:'idle'}});
+  const view=await refresh();
+  assert.deepEqual(nodes(view).filter(n=>n.props['data-runtime-status']).map(text),['生成中','空闲']);
+});
+
+test('legacy online members remain unknown and offline overrides stale activity',async t=>{
+  const {refresh}=await mount(t,{peerExtra:{activity:'generating'}});
+  const view=await refresh();
+  assert.deepEqual(nodes(view).filter(n=>n.props['data-runtime-status']).map(text),['运行状态未知','离线']);
+});
+
+test('task create defaults to append and sends explicit interrupt without changing recipient',async t=>{
+  const {refresh,requests,peer}=await mount(t,{respond:r=>r.tool==='team_task'&&r.args.action==='create'?{task:{id:'new',...r.args,status:'pending'}}:undefined});
+  let view=await refresh();find(view,'button','分派任务').props.onClick();view=await refresh();
+  assert.equal(labelled(view,'任务投递模式','select').props.value,'append');
+  labelled(view,'任务标题','input').props.onChange({target:{value:'检查'}});view=await refresh();
+  labelled(view,'任务投递模式','select').props.onChange({target:{value:'interrupt'}});view=await refresh();
+  await find(view,'button','创建任务').props.onClick();view=await refresh();
+  const request=requests.find(r=>r.args?.action==='create');
+  assert.equal(request.args.deliveryMode,'interrupt');assert.equal(request.args.ownerAgentId,'lead:session-AAA');
+  assert.ok(request.args.operationId);assert.match(text(view),/插话 · 立即送达/);
+  assert.ok(peer.memberId);
+});
+
+test('task edit preserves existing mode and uses the read revision',async t=>{
+  const stored={id:'task1',title:'关卡审查',description:'',ownerAgentId:'session-BBB',ownerInstanceId:'peer',status:'pending',revision:7,blockedBy:[],writeScopes:[],deliveryMode:'interrupt'};
+  const {refresh,requests}=await mount(t,{respond:r=>r.tool==='team_task'&&r.args.action==='get'?stored:r.tool==='team_task'&&r.args.action==='update'?{task:{...stored,...r.args}}:undefined});
+  let view=await refresh();find(view,'button','任务看板').props.onClick();view=await refresh();find(view,'button','查看与编辑').props.onClick();await tick();view=await refresh();
+  assert.equal(labelled(view,'任务投递模式','select').props.value,'interrupt');
+  await find(view,'button','保存任务').props.onClick();
+  const request=requests.find(r=>r.args?.action==='update');
+  assert.equal(request.args.deliveryMode,'interrupt');assert.equal(request.args.expectedRevision,7);assert.equal(request.args.ownerAgentId,undefined);
+});
+
+test('confirmation request requires a recipient and emits a stable structured request',async t=>{
+  const {refresh,requests,peer}=await mount(t,{respond:r=>r.tool==='team_talk'&&r.args.action==='start'?{result:{id:'thread',topic:r.args.topic,messages:[{text:'',signal:r.args.signal}]}}:undefined});
+  let view=await refresh();find(view,'button','讨论').props.onClick();view=await refresh();find(view,'button','新建讨论').props.onClick();view=await refresh();
+  labelled(view,'讨论主题','input').props.onChange({target:{value:'确认验收'}});view=await refresh();
+  labelled(view,'请求成员明确确认','input').props.onChange({target:{checked:true}});view=await refresh();
+  assert.equal(find(view,'button','发起讨论').props.disabled,true);
+  labelled(view,'确认接收人','select').props.onChange({target:{value:peer.memberId}});view=await refresh();
+  await find(view,'button','发起讨论').props.onClick();
+  const args=requests.find(r=>r.args?.action==='start').args;
+  assert.equal(args.toAgentId,peer.memberId);assert.equal(args.signal.status,'requested');assert.ok(args.signal.requestId);assert.ok(args.operationId);
+});
+
+test('confirmation response is explicit, targeted and never completes a task',async t=>{
+  const original={id:'msg1',senderId:'peer:session-BBB',to:'lead:session-AAA',createdAt:'2026-12-20T00:00:00Z',text:'请确认',signal:{requestId:'req1',status:'requested'}};
+  const {refresh,requests}=await mount(t,{respond:r=>r.tool!=='team_talk'?undefined:r.args.action==='threads'?{threads:[{id:'thread',topic:'验收',messageCount:1}],total:1}:r.args.action==='read'?{threadId:'thread',topic:'验收',status:'open',messages:[original]}:r.args.action==='reply'?{result:{id:'msg2',senderId:'lead:session-AAA',createdAt:original.createdAt,text:'',signal:r.args.signal}}:undefined});
+  let view=await refresh();find(view,'button','讨论').props.onClick();view=await refresh();find(view,'button','阅读回复').props.onClick();await tick();view=await refresh();
+  assert.equal(requests.some(r=>r.args?.signal),false);
+  labelled(view,'确认说明','textarea').props.onChange({target:{value:'开始检查'}});view=await refresh();
+  await find(view,'button','接受请求').props.onClick();view=await refresh();
+  assert.deepEqual(requests.find(r=>r.args?.signal).args.signal,{requestId:'req1',status:'accepted',response:'开始检查'});
+  assert.ok(find(view,'button','报告完成'));assert.equal(nodes(view).some(n=>n.type==='button'&&text(n)==='接受请求'),false);
+  assert.equal(requests.some(r=>r.tool==='team_task'&&r.args.action==='complete'),false);
 });
 
 async function selection(t,{settings=false,writable=true,saved=[],sessions,partial=false,failSave=false,failStatus=false,unchangedGeneration=false,statusExtra={},pick=null}={}){

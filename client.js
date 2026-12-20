@@ -5,6 +5,8 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const copy = {
       zh: {
+        deliveryMode:'任务投递模式',deliveryAppend:'追加 · 当前生成结束后处理',deliveryInterrupt:'插话 · 立即送达',deliveryHint:'追加不会打断当前生成；插话会立即交给正在运行的 Agent。不会自动确认任务已完成。',generating:'生成中',idle:'空闲',runtimeUnknown:'运行状态未知',
+        requestConfirmation:'请求成员明确确认',confirmationTarget:'确认接收人',confirmationHint:'确认信号是结构化回执，不是普通回复，也不会自动完成任务。接收人可接受、拒绝，再报告完成或失败。',signalRequested:'等待确认',signalAccepted:'已接受',signalRejected:'已拒绝',signalCompleted:'已报告完成',signalFailed:'已报告失败',signalAccept:'接受请求',signalReject:'拒绝请求',signalComplete:'报告完成',signalFail:'报告失败',signalResponse:'确认说明（可选）',signalHistory:'加载完整讨论后可响应确认请求，避免使用过期状态。',signalSent:'确认信号已发布',
         savingSessions:'正在保存选择…',confirmingSessions:'正在确认名单…',uncertainSessions:'名单可能已保存，但未能确认。请点「重新检查」核对后再操作。',
         missingSession:'有会话已不可用，请重新读取会话并取消勾选失效项。',selectionChanged:'团队连接或名单已变化。请按最新名单重新选择。',
         enrollmentSearch:'搜索项目、对话或会话 ID',enrollmentCount:'已选择',enrollmentLimit:'最多选择 200 个会话。',enrollmentDirty:'选择尚未保存。勾选不会立即加入团队。',enrollmentSaved:'参与会话已保存',enrollmentEmpty:'没有可选择的会话。打开项目中的对话后重新读取。',enrollmentNoMatch:'没有匹配的会话。',enrollmentPartial:'部分会话未能读取；已保存的会话仍会保留，可取消勾选。',enrollmentUnavailable:'不可用 / 已保存',enrollmentOffline:'离线',enrollmentReload:'重新读取会话',enrollmentRestore:'撤销未保存的更改',enrollmentRequired:'当前会话尚未保存加入团队。请勾选并保存后进入。',
@@ -46,6 +48,8 @@ window.__ModuleLoader__.load({
          rollback:'恢复旧目录（仅限目标为空）',rolledBack:'已恢复旧目录，无需切换连接。',unsafeRollback:'无法确认目标为空，已拒绝回退。请检查目标目录，若已发布请继续迁移。',
       },
       en: {
+        deliveryMode:'Task delivery mode',deliveryAppend:'Append · after the current generation',deliveryInterrupt:'Interrupt · deliver immediately',deliveryHint:'Append waits for the current generation. Interrupt delivers to a running Agent immediately. Neither confirms task completion.',generating:'Generating',idle:'Idle',runtimeUnknown:'Runtime status unknown',
+        requestConfirmation:'Request explicit confirmation',confirmationTarget:'Confirmation recipient',confirmationHint:'Structured acknowledgements are not ordinary replies and never complete tasks automatically. Recipients can accept or reject, then report completion or failure.',signalRequested:'Awaiting confirmation',signalAccepted:'Accepted',signalRejected:'Rejected',signalCompleted:'Reported complete',signalFailed:'Reported failed',signalAccept:'Accept request',signalReject:'Reject request',signalComplete:'Report complete',signalFail:'Report failure',signalResponse:'Confirmation note (optional)',signalHistory:'Load the full discussion before responding to avoid acting on an outdated status.',signalSent:'Confirmation signal posted',
         savingSessions:'Saving selection…',confirmingSessions:'Confirming membership…',uncertainSessions:'The selection may have been saved. Use Check again before retrying.',
         missingSession:'A session is no longer available. Reload sessions and deselect unavailable entries.',selectionChanged:'The connection or roster changed. Check the latest selection before editing.',
         enrollmentSearch:'Search projects, conversations or session IDs',enrollmentCount:'Selected',enrollmentLimit:'Select at most 200 sessions.',enrollmentDirty:'Unsaved selection. Checking a box does not enroll a session.',enrollmentSaved:'Participating sessions saved',enrollmentEmpty:'No sessions available. Open a project conversation and reload.',enrollmentNoMatch:'No matching sessions.',enrollmentPartial:'Some sessions could not be loaded. Saved sessions remain selected and can be removed.',enrollmentUnavailable:'Unavailable / saved',enrollmentOffline:'Offline',enrollmentReload:'Reload sessions',enrollmentRestore:'Undo unsaved changes',enrollmentRequired:'This session has not been saved for this team. Select and save it before opening the board.',
@@ -154,11 +158,12 @@ window.__ModuleLoader__.load({
           const [assignment,setAssignment] = React.useState({memberId:'',role:''});
           const [template,setTemplate] = React.useState('software');
           const [confirmed,setConfirmed] = React.useState(false);
-          const [draft,setDraft] = React.useState({title:'',description:'',ownerAgentId:'',blockedBy:'',writeScopes:''});
+          const [draft,setDraft] = React.useState({title:'',description:'',ownerAgentId:'',blockedBy:'',writeScopes:'',deliveryMode:'append'});
           const [task,setTask] = React.useState(null);
           const [topic,setTopic] = React.useState({topic:'',message:'',participants:''});
           const [thread,setThread] = React.useState(null);
           const [reply,setReply] = React.useState('');
+          const [signalResponses,setSignalResponses] = React.useState({});
           const gate = React.useRef(false);
           const generation = React.useRef(0);
           const retry = React.useRef(null);
@@ -210,7 +215,9 @@ window.__ModuleLoader__.load({
           function remember(cards){
             if(cards?.length)setLabels(old=>{const next=new Map(old);for(const m of cards)if(m)next.set(m.memberId,m);return next;});
           }
-          const memberOptions=members.map(m=>[m.memberId,memberLabel(directory.get(m.memberId))+(m.online?'':` · ${t('bOffline')}`)]);
+          const runtimeState=m=>!m.online?'offline':['generating','idle','offline'].includes(m.activity)?m.activity:'unknown';
+          const runtimeLabel=m=>t(({generating:'generating',idle:'idle',offline:'bOffline',unknown:'runtimeUnknown'})[runtimeState(m)]);
+          const memberOptions=members.map(m=>[m.memberId,memberLabel(directory.get(m.memberId))+` · ${runtimeLabel(m)}`]);
           const ownerOptions = [['',t('bUnassigned')],...memberOptions];
           function begin() { if(gate.current) return null; gate.current=true; setBusy(true); setError(''); setNotice(''); return {scope,epoch:generation.current}; }
           function live(token) {return token.scope===scopeRef.current && token.epoch===generation.current;}
@@ -246,19 +253,19 @@ window.__ModuleLoader__.load({
               const result=tool==='owner' ? await post({action:'edit_member',generation:status.generation,args:payload}) : await call(sessionId,tool,payload);
               if(!live(token))return;
               retry.current=null;apply?.(result);
-              setNotice(t(tool==='owner'?(args.namesOnly?'bNameUpdated':'edited'):tool==='team_task'?'bTaskDone':tool==='team_talk'?'bPosted':args.action==='set_profile'?'bRename':'bRolesDone'));
+              setNotice(t(tool==='owner'?(args.namesOnly?'bNameUpdated':'edited'):tool==='team_task'?'bTaskDone':tool==='team_talk'?(args.signal?'signalSent':'bPosted'):args.action==='set_profile'?'bRename':'bRolesDone'));
             }
             catch(err){if(err?.code==='REVISION_CONFLICT')retry.current=null;fail(err,token);}finally{end(token);}
           }
           React.useEffect(()=>{generation.current++;gate.current=false;load('members');return()=>{generation.current++;};},[scope]);
           React.useEffect(()=>{if(!pages[tab]&&!gate.current)load(tab);},[tab]);
           function pager(key) {return h('div',{className:'dc-between'},h('span',{className:'dc-muted'},`${t('bCount')}: ${rows(key).length}${pages[key]?.total!==undefined?' / '+pages[key].total:''}`),pages[key]?.truncated&&button('bMore',()=>load(key,true)));}
-          function taskPayload(item) {return {title:item.title.trim(),description:item.description,...(item.id&&item.ownerAgentId===item.originalOwner?{}:{ownerAgentId:item.ownerAgentId}),blockedBy:split(item.blockedBy),writeScopes:item.writeScopes.split('\n').map(x=>x.trim()).filter(Boolean)};}
+          function taskPayload(item) {return {title:item.title.trim(),description:item.description,deliveryMode:item.deliveryMode||'append',...(item.id&&item.ownerAgentId===item.originalOwner?{}:{ownerAgentId:item.ownerAgentId}),blockedBy:split(item.blockedBy),writeScopes:item.writeScopes.split('\n').map(x=>x.trim()).filter(Boolean)};}
           function taskSaved(result) {setTask(null);setPages(old=>({...old,tasks:{...old.tasks,rows:(old.tasks?.rows||[]).map(x=>x.id===result.task.id?result.task:x)}}));}
           const ownerKey=x=>!x.ownerAgentId?'':x.ownerInstanceId?`${x.ownerInstanceId}:${x.ownerAgentId}`:x.ownerAgentId;
           const ownerText=id=>id?`${t('owner')} · ${labelFor(id)}`:t('bUnassigned');
           function openTask(id) {read('team_task',{action:'get',taskId:id},r=>{
-            setComposing('');setTask({...r,originalOwner:ownerKey(r),ownerAgentId:ownerKey(r),blockedBy:r.blockedBy.join(', '),writeScopes:r.writeScopes.join('\n')});
+            setComposing('');setTask({...r,deliveryMode:r.deliveryMode||'append',originalOwner:ownerKey(r),ownerAgentId:ownerKey(r),blockedBy:r.blockedBy.join(', '),writeScopes:r.writeScopes.join('\n')});
           });}
           function openThread(id,more=false) {read('team_talk',{action:'read',threadId:id,fullText:true,limit:10,...(more&&thread?.nextAfterMessageId?{afterMessageId:thread.nextAfterMessageId}:{})},r=>setThread({...r,messages:more?[...(thread?.messages||[]),...r.messages].filter((m,i,a)=>a.findIndex(x=>x.id===m.id)===i).sort((a,b)=>(a.sequence||0)-(b.sequence||0)||a.createdAt.localeCompare(b.createdAt)):r.messages}));}
           function fillProfile(m) {
@@ -343,6 +350,7 @@ window.__ModuleLoader__.load({
             const owners=item.ownerAgentId&&!ownerOptions.some(x=>x[0]===item.ownerAgentId)?[...ownerOptions,[item.ownerAgentId,labelFor(item.ownerAgentId)]]:ownerOptions;
             return stack(field('bTitleField',item.title,change('title'),{max:160}),field('bDescription',item.description||'',change('description'),{area:true,max:5000}),
               field('bOwner',item.ownerAgentId,change('ownerAgentId'),{options:owners}),
+              field('deliveryMode',item.deliveryMode||'append',change('deliveryMode'),{options:[['append',t('deliveryAppend')],['interrupt',t('deliveryInterrupt')]]}),muted(t('deliveryHint')),
               fold('bAdvanced',picks('bPrereq','bDependencies',item.blockedBy,rows('tasks').filter(x=>x.id!==item.id).map(x=>[x.id,`${x.title} · ${stateLabel(x.status)}`]),change('blockedBy')),
                 field('bScopes',item.writeScopes,change('writeScopes'),{area:true})));
           }
@@ -362,7 +370,7 @@ window.__ModuleLoader__.load({
               return h('article',{key:m.memberId,className:'dc-person','data-current':mine},
                 h('div',{className:'dc-member-row'},
                   h('div',{className:'dc-compact'},h('div',{className:'dc-name'},h('strong',null,cardLabel.displayName||t('bMember')),edit,
-                    mine&&h('span',{className:'dc-board-badge'},t('bMe')),h('span',{className:'dc-presence '+(m.online?'dc-good':'dc-muted')},t(m.online?'bOnline':'bOffline'))),
+                    mine&&h('span',{className:'dc-board-badge'},t('bMe')),h('span',{className:'dc-presence '+(m.online?'dc-good':'dc-muted'),'data-runtime-status':runtimeState(m)},runtimeLabel(m))),
                     h('div',{className:'dc-context'},context(cardLabel),suffix(cardLabel))),
                   h('div',{className:'dc-compact'},h('span',null,roleFor(m)),h('small',null,t('access'),' · ',t(m.access||'collaborate'))),
                   row(canEdit&&button('bFocus',()=>{setTask(null);setComposing('tasks');setDraft({...draft,ownerAgentId:m.memberId});selectTab('tasks');}),
@@ -402,36 +410,57 @@ window.__ModuleLoader__.load({
             if(!task&&composing!=='tasks')return stack(between(title('bTasks'),canEdit&&button('bCreate',()=>setComposing('tasks'),false,true)),
               rows('tasks').length?h('div',{className:'dc-list'},rows('tasks').map(x=>h('article',{key:x.id,className:'dc-task'},
                 between(row(h('strong',null,x.title),h('span',{className:'dc-board-badge'},stateLabel(x.status))),button(canEdit?'bDetails':'viewTask',()=>openTask(x.id))),
-                muted(ownerText(ownerKey(x)))))):muted(t(canEdit?'bNoTask':'bEmpty')),pager('tasks'));
+                muted(ownerText(ownerKey(x))),muted(t(x.deliveryMode==='interrupt'?'deliveryInterrupt':'deliveryAppend'))))):muted(t(canEdit?'bNoTask':'bEmpty')),pager('tasks'));
             const editor=task?card(between(title('bDetails'),button('bClose',close)),fold('moreInfo',idHint(`${task.id} · ${t('bRevision')} ${task.revision}`)),
               taskFields(task,setTask),muted(stateLabel(task.status)),row(
                 button('bSaveTask',()=>write('team_task',{action:'update',taskId:task.id,expectedRevision:task.revision,...taskPayload(task)},taskSaved),!task.title.trim(),true),
                 button(task.status==='completed'?'bReopen':'bComplete',()=>write('team_task',{action:task.status==='completed'?'reopen':'complete',taskId:task.id,expectedRevision:task.revision},taskSaved)))):
               card(between(title('bCreate'),button('cancel',close)),muted(t('newTaskHint')),taskFields(draft,setDraft),muted(t('bNotify')),button('bCreate',()=>write('team_task',{action:'create',...taskPayload(draft)},r=>{
-                setDraft({title:'',description:'',ownerAgentId:'',blockedBy:'',writeScopes:''});addRow('tasks',r.task);close();
+                setDraft({title:'',description:'',ownerAgentId:'',blockedBy:'',writeScopes:'',deliveryMode:'append'});addRow('tasks',r.task);close();
               }),!draft.title.trim(),true));
             return h('section',{className:'dc-stack dc-narrow',tabIndex:-1,ref:detailsRef},pages.members?.truncated&&button('bMore',()=>load('members',true)),canEdit?editor:task?card(between(h('strong',null,task.title),button('bClose',close)),muted(ownerText(task.ownerAgentId)),muted(stateLabel(task.status)),h('p',{className:'dc-board-body'},task.description)):button('bClose',close));
           }
           function talk(){
             const target=(value,set)=>field('bTalkTo',value,set,{options:[['',t('bPublic')],...memberOptions,...(value&&!memberOptions.some(([id])=>id===value)?[[value,labelFor(value)]]:[])]});
+            const signalLabels={requested:'signalRequested',accepted:'signalAccepted',rejected:'signalRejected',completed:'signalCompleted',failed:'signalFailed'};
+            const signalInvalid=!!topic.requestId&&!topic.toAgentId;
             const compose=card(between(title('newTalk'),button('cancel',()=>setComposing(''))),field('bTopic',topic.topic,v=>setTopic({...topic,topic:v}),{max:240}),
               picks('bSelect','bParticipants',topic.participants,memberOptions,v=>setTopic({...topic,participants:v})),
               field('bMessage',topic.message,v=>setTopic({...topic,message:v}),{area:true,max:4000}),muted(t('bNotify')),
+              h('label',{className:'dc-board-check'},h('input',{type:'checkbox',checked:!!topic.requestId,disabled:busy,onChange:e=>setTopic({...topic,requestId:e.target.checked?crypto.randomUUID():'',toAgentId:''})}),t('requestConfirmation')),
+              topic.requestId&&stack(field('confirmationTarget',topic.toAgentId||'',v=>setTopic({...topic,toAgentId:v}),{options:[['',t('bSelect')],...memberOptions.filter(([id])=>id!==self?.memberId)]}),muted(t('confirmationHint'))),
               row(...['start','brainstorm'].map(action=>button(action==='start'?'bDiscussion':'bBrainstorm',()=>write('team_talk',{
-                action,topic:topic.topic.trim(),message:topic.message,participants:split(topic.participants)
-              },r=>{const x=r.result;setComposing('');setTopic({topic:'',message:'',participants:''});addRow('talk',{...x,messageCount:x.messages.length,lastMessage:x.messages.at(-1)?.text.slice(0,180)});}),!topic.topic.trim(),action==='start'))));
+                action,topic:topic.topic.trim(),message:topic.message,participants:split(topic.participants),...(topic.requestId?{toAgentId:topic.toAgentId,signal:{requestId:topic.requestId,status:'requested'}}:{})
+              },r=>{const x=r.result;setComposing('');setTopic({topic:'',message:'',participants:''});addRow('talk',{...x,messageCount:x.messages.length,lastMessage:x.messages.at(-1)?.text.slice(0,180)});}),!topic.topic.trim()||signalInvalid,action==='start'))));
             if(!thread&&canEdit&&composing==='talk')return h('div',{className:'dc-narrow dc-stack',tabIndex:-1,ref:detailsRef},pages.members?.truncated&&button('bMore',()=>load('members',true)),compose);
             if(!thread)return stack(between(title('bTalk'),canEdit&&button('newTalk',()=>setComposing('talk'),false,true)),muted(t('bUntrusted')),
               rows('talk').length?h('div',{className:'dc-list'},rows('talk').map(x=>h('article',{key:x.id,className:'dc-task'},
                 between(row(h('strong',null,x.topic),h('small',null,`${t(x.kind==='brainstorm'?'bBrainstorm':'bTalk')} · ${x.messageCount||0}`)),
                   button('bRead',()=>{setReply('');setDirect('');openThread(x.id);})),x.lastMessage&&muted(x.lastMessage)))):muted(t(canEdit?'noTalk':'bEmpty')),pager('talk'));
+            const latestSignals=new Map();
+            for(const m of thread.messages)if(m.signal)latestSignals.set(m.signal.requestId,m.signal);
+            function appended(r){
+              setThread({...thread,messages:[...thread.messages,r.result]});
+              setPages(old=>({...old,talk:{...old.talk,rows:old.talk.rows.map(x=>x.id===thread.threadId?{...x,messageCount:x.messageCount+1,lastMessage:r.result.text}:x)}}));
+            }
+            function signalControls(m){
+              if(!m.signal)return null;
+              const latest=latestSignals.get(m.signal.requestId),response=signalResponses[m.signal.requestId]||'';
+              const eligible=m.signal.status==='requested'&&m.to===self?.memberId&&['requested','accepted'].includes(latest.status)&&thread.status!=='closed'&&access!=='read';
+              const actions=(latest.status==='requested'?['accepted','rejected']:['completed','failed','rejected']).map(status=>button(({accepted:'signalAccept',rejected:'signalReject',completed:'signalComplete',failed:'signalFail'})[status],()=>write('team_talk',{
+                action:'reply',threadId:thread.threadId,signal:{requestId:m.signal.requestId,status,...(response.trim()?{response:response.trim()}:{})}
+              },r=>{appended(r);setSignalResponses({...signalResponses,[m.signal.requestId]:''});})));
+              return stack(h('span',{className:'dc-board-badge'},t(signalLabels[m.signal.status])),m.signal.response&&h('p',{className:'dc-board-body'},m.signal.response),
+                m.signal.status==='requested'&&latest!==m.signal&&muted(t(signalLabels[latest.status])),
+                eligible&&(thread.truncated?muted(t('signalHistory')):stack(field('signalResponse',response,v=>setSignalResponses({...signalResponses,[m.signal.requestId]:v}),{area:true,max:2000}),
+                  row(...actions))));
+            }
             return h('section',{className:'dc-stack',tabIndex:-1,ref:detailsRef},between(h('h3',null,thread.topic),button('bClose',()=>setThread(null))),
-              muted(t('bUntrusted')),...thread.messages.map(m=>h('article',{key:m.id,className:'dc-box dc-stack'},muted(`${labelFor(m.senderId)} · ${new Date(m.createdAt).toLocaleString()}`),h('p',{className:'dc-board-body'},m.text))),
+              muted(t('bUntrusted')),...thread.messages.map(m=>h('article',{key:m.id,className:'dc-box dc-stack'},muted(`${labelFor(m.senderId)} · ${new Date(m.createdAt).toLocaleString()}`),h('p',{className:'dc-board-body'},m.text),signalControls(m))),
               thread.truncated?button('bMore',()=>openThread(thread.threadId,true)):thread.status==='closed'?muted(t('bThreadClosed')):access==='read'?muted(t('readHint')):
                 stack(pages.members?.truncated&&button('bMore',()=>load('members',true)),target(direct,setDirect),field('bMessage',reply,setReply,{area:true,max:4000}),muted(t('bNotify')),
                   button('bReply',()=>write('team_talk',{action:'reply',threadId:thread.threadId,message:reply,...(direct?{toAgentId:direct}:{})},r=>{
-                    setThread({...thread,messages:[...thread.messages,r.result]});setReply('');
-                    setPages(old=>({...old,talk:{...old.talk,rows:old.talk.rows.map(x=>x.id===thread.threadId?{...x,messageCount:x.messageCount+1,lastMessage:r.result.text}:x)}}));
+                    appended(r);setReply('');
                   }),!reply.trim(),true)));
           }
           function leases(){return stack(muted(t('bLeaseNote')),...rows('locks').map(x=>h('article',{key:x.id,className:'dc-box dc-stack'},h('strong',null,x.resource),muted(labelFor(x.owner)),

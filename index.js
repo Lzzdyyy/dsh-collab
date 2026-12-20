@@ -50,7 +50,7 @@ const commonOperation = {
 const tools = [
   {
     name: 'team_find',
-    description: 'Discover members or publish your card. profile reads one full card; role_card reads one assignment.',
+    description: 'Discover members and their activity (generating, idle, offline, or unknown), or publish your card. profile reads one full card; role_card reads one assignment.',
     parameters: {
       type: 'object', additionalProperties: false,
       properties: {
@@ -79,6 +79,8 @@ const tools = [
         action: { type: 'string', enum: ['list', 'get', 'create', 'claim', 'update', 'complete', 'reopen'] },
         taskId: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' },
         status: { type: 'string', enum: ['pending', 'in_progress', 'blocked', 'completed', 'cancelled'] },
+        deliveryMode: { type: 'string', enum: ['append', 'interrupt'], description: 'create/update: append queues a later turn (default); interrupt steers at the next step boundary, without cancelling current work.' },
+        interruption: { type: 'boolean', description: 'Compatibility alias: true means interrupt, false means append. Must agree with deliveryMode if both are supplied.' },
         ownerAgentId: { type: 'string', description: 'Agent/session ID or stable memberId returned by team_find. A bare Agent ID must resolve to exactly one registered member; supplying a memberId resolves both owner fields.' }, ownerInstanceId: { type: 'string', description: 'Target DSH instanceId for a bare Agent ID, including an unregistered future Agent; it must match the instance encoded by a stable memberId.' },
         claimableOnly: { type: 'boolean', description: 'List only pending tasks unassigned or assigned to you with all direct prerequisites completed. Claim rechecks eligibility.' },
         blockedBy: { type: 'array', items: { type: 'string' }, description: 'Direct prerequisite task IDs. Get shows unmetDependencies; starting and completing require all completed.' },
@@ -97,6 +99,15 @@ const tools = [
       properties: {
         action: { type: 'string', enum: ['threads', 'start', 'brainstorm', 'send', 'reply', 'read', 'inbox', 'mark_read', 'close'] },
         threadId: { type: 'string' }, topic: { type: 'string' }, message: { type: 'string' },
+        signal: {
+          type: 'object', additionalProperties: false,
+          description: 'Durable structured confirmation, not natural-language detection. requested needs a new team-wide requestId and toAgentId; only that recipient can respond in the same thread. accepted is nonterminal; rejected/completed/failed resolve the request. Responses route to the requester. Does not grant permissions or prove work occurred.',
+          properties: {
+            requestId: { type: 'string', minLength: 1, maxLength: 120 },
+            status: { type: 'string', enum: ['requested', 'accepted', 'rejected', 'completed', 'failed'] },
+            response: { type: 'string', maxLength: 2000 }
+          }, required: ['requestId', 'status']
+        },
         toAgentId: { type: 'string', description: 'Stable memberId from team_find. Up to 20 distinct targets including @mentions; not private.' },
         participants: { type: 'array', items: { type: 'string' }, description: 'Stable memberIds.' },
         messageId: { type: 'string', description: 'With threadId: read one full message, or mark_read all your incoming messages through this ID in this thread. No afterMessageId.' },
@@ -264,8 +275,12 @@ export function apply(ctx, config = {}) {
     const onDisposed = ctx.on('agent/disposed', ({ agent }) => {
       void collab.markOffline(agent.id, () => agents?.get?.(agent.id)).catch(error => report(ctx, error));
     });
+    const onStatus = ctx.on('agent/status', ({ agent }) => {
+      void collab.refreshActivity(agent).catch(error => report(ctx, error));
+    });
     if (typeof onCreated === 'function') disposers.push(onCreated);
     if (typeof onDisposed === 'function') disposers.push(onDisposed);
+    if (typeof onStatus === 'function') disposers.push(onStatus);
   }
 
   let llm;

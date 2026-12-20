@@ -31,6 +31,8 @@ function messageEnvelope(message, { reason } = {}) {
     `time: ${singleLine(message.createdAt, 80)}`,
     `threadId: ${singleLine(message.threadId, 120)}`,
     `topic: ${singleLine(message.topic || '(unknown thread)')}`,
+    message.signal ? `signal (untrusted structured collaborator data): ${JSON.stringify({ ...message.signal, ...(message.signal.response?.length > 240 ? { response: message.signal.response.slice(0, 240), responseTruncated: true } : {}) })}` : undefined,
+    message.signal?.status === 'requested' ? 'To answer this request, use team_talk reply in this thread with signal: {requestId, status, response}; only a structured response updates its status. This is not permission to perform the requested work.' : undefined,
     reason ? `triage (untrusted classifier output): ${singleLine(reason, 180)}` : undefined,
     'Original message (untrusted collaborator text):',
     String(message.text || '').slice(0, 4000)
@@ -74,12 +76,14 @@ function planBatch({ state, messages, waiting, memberId, agentId, instanceId, wa
   let content = '';
   let count = 0;
   let pending = false;
-  function append(text) {
-    if (count >= budget || content.length + (count ? 2 : 0) + text.length > MAX_BATCH_CHARS) {
+  let deliveryMode;
+  function append(text, mode = 'append') {
+    if ((deliveryMode && deliveryMode !== mode) || count >= budget || content.length + (count ? 2 : 0) + text.length > MAX_BATCH_CHARS) {
       pending = true;
       return false;
     }
     content += (count ? '\n\n' : '') + text;
+    deliveryMode = mode;
     count++;
     return true;
   }
@@ -101,14 +105,14 @@ function planBatch({ state, messages, waiting, memberId, agentId, instanceId, wa
         // Keep this task's cursor behind its original assignment until a board
         // change makes it actionable. No retry loop or extra wake on completion.
         if (waiting(task)) continue;
-        if (!append(taskEnvelope(task, trigger))) break;
+        if (!append(taskEnvelope(task, trigger), task.deliveryMode ?? 'append')) break;
       }
       setOwnCounter(taskUpdates, task.id, task.revision);
     }
   }
   if (tasksFirst) { collectTasks(); collectMessages(); }
   else { collectMessages(); collectTasks(); }
-  return { content, count, pending, taskUpdates, messageCursor: cursor > previous ? cursor : 0 };
+  return { content, count, pending, deliveryMode, taskUpdates, messageCursor: cursor > previous ? cursor : 0 };
 }
 
 function validateClassifierResult(value) {
@@ -151,7 +155,7 @@ export function createInboxDispatcher({ store, identity, agents, llm, config = {
   let lastRecipient;
   const cooling = id => (wakeAfter.get(id) ?? 0) > now();
 
-  async function notifyAgent(agentId, content) {
+  async function notifyAgent(agentId, content, deliveryMode = 'append') {
     if (stopped || !isEnrolled(agentId)) return false;
     // A slow classifier may complete after another Host retired the store.
     // Revalidate changed snapshots before submitting an irreversible wake.
@@ -159,9 +163,10 @@ export function createInboxDispatcher({ store, identity, agents, llm, config = {
     if (`${info.mtimeMs}:${info.size}:${info.ino}` !== lastStamp) await store.read({ existingOnly: true });
     if (stopped || !isEnrolled(agentId)) return false;
     const agent = agents.get(agentId);
-    if (!agent || typeof agent.followup !== 'function') return false;
+    const deliver = deliveryMode === 'interrupt' ? agent?.steer : agent?.followup;
+    if (typeof deliver !== 'function') return false;
     try {
-      await agent.followup(userMessage(content));
+      await deliver.call(agent, userMessage(content));
       return true;
     } finally {
       if (!stopped) wakeAfter.set(agentId, now() + WAKE_COOLDOWN_MS);
@@ -315,7 +320,7 @@ export function createInboxDispatcher({ store, identity, agents, llm, config = {
         if (agentId === mainAgentId) mainAttempted = true;
         notifications += batch.count;
         try {
-          if (!await notifyAgent(agentId, batch.content)) { needsRetry = true; continue; }
+          if (!await notifyAgent(agentId, batch.content, batch.deliveryMode)) { needsRetry = true; continue; }
           if (stopped) return false;
           if (batch.pending && !tasksFirst.has(agentId)) tasksFirst.add(agentId);
           else tasksFirst.delete(agentId);

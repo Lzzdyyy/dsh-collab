@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { checkAccess, CollabError, LIST_LENGTHS, MAX_LIST_ITEMS, TeamStore } from './store.js';
+import { cleanSignal, signalTarget } from './signals.js';
 
 const text = (value, field, max = 3000, required = false) => {
   if (typeof value !== 'string' || (required && !value.trim()) || value.length > max) {
@@ -48,6 +49,11 @@ function taskRequest(actor, operationId, args) {
   }
   const fields = {};
   if (action === 'create' || action === 'update') {
+    if (args.deliveryMode !== undefined && !['append', 'interrupt'].includes(args.deliveryMode)) throw new CollabError('INVALID_INPUT', 'deliveryMode must be append or interrupt.');
+    if (args.interruption !== undefined && typeof args.interruption !== 'boolean') throw new CollabError('INVALID_INPUT', 'interruption must be a boolean.');
+    const aliasMode = args.interruption === undefined ? undefined : args.interruption ? 'interrupt' : 'append';
+    if (args.deliveryMode !== undefined && aliasMode !== undefined && args.deliveryMode !== aliasMode) throw new CollabError('INVALID_INPUT', 'deliveryMode conflicts with interruption.');
+    if (args.deliveryMode !== undefined || aliasMode !== undefined) fields.deliveryMode = args.deliveryMode ?? aliasMode;
     if (args.title !== undefined || action === 'create') fields.title = text(args.title, 'title', 160, true);
     if (args.description !== undefined) fields.description = text(args.description, 'description', 5000);
     if (action === 'update' && args.status !== undefined) {
@@ -67,11 +73,14 @@ function talkRequest(actor, operationId, args) {
     fields.participants = stringList(args.participants, 'participants');
   }
   if (args.action !== 'close') {
-    if (!opening || args.message) fields.text = text(args.message, 'message', 4000, true);
+    if (args.signal !== undefined) fields.signal = cleanSignal(args.signal);
+    if (!opening || args.message) fields.text = args.message === undefined && fields.signal ? '' : text(args.message, 'message', 4000, true);
     if (args.toAgentId !== undefined) fields.to = text(args.toAgentId, 'toAgentId', LIST_LENGTHS.mentions, true);
+  } else if (args.signal !== undefined) {
+    throw new CollabError('INVALID_INPUT', 'signal is only supported when sending a message.');
   }
   return checkedRequest({ actor, operationId, type: `talk.${args.action}` }, opening ? {} : { threadId: args.threadId }, fields,
-    result => opening ? { topic: result.topic, participants: result.participants, text: result.messages?.[0]?.text, to: result.messages?.[0]?.to } : result);
+    result => opening ? { topic: result.topic, participants: result.participants, text: result.messages?.[0]?.text, to: result.messages?.[0]?.to, signal: result.messages?.[0]?.signal } : result);
 }
 
 const threadStatus = thread => thread.status ?? (thread.closedAt === undefined ? 'open' : 'closed');
@@ -133,7 +142,7 @@ function taskPage(state, args, caller) {
   const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
   const tasks = boundedPage(remaining, limit, task => {
     const { id, revision, title, ownerAgentId, ownerInstanceId, blockedBy, writeScopes, updatedAt, createdBy } = task;
-    return { id, revision, title, status: taskStatus(task), ownerAgentId, ownerInstanceId, blockedBy, writeScopes, updatedAt, createdBy };
+    return { id, revision, title, status: taskStatus(task), deliveryMode: task.deliveryMode ?? 'append', ownerAgentId, ownerInstanceId, blockedBy, writeScopes, updatedAt, createdBy };
   });
   return { tasks, total, revision: state.revision, nextAfterTaskId: tasks.at(-1)?.id ?? null, truncated: tasks.length < remaining.length };
 }
@@ -189,6 +198,7 @@ function messageView({ message, thread, participating, unread }, fullText) {
   const { id, senderId, createdAt, sequence, to, mentions, unresolvedMentions } = message;
   const body = fullText ? message.text : preview(message.text, PREVIEW_LENGTH);
   const view = { id, senderId, createdAt, text: body, unread };
+  if (message.signal !== undefined) view.signal = message.signal;
   if (body.length !== message.text.length) Object.assign(view, { textTruncated: true, textLength: message.text.length });
   if (sequence !== undefined) view.sequence = sequence;
   if (to !== undefined) view.to = to;
@@ -262,6 +272,10 @@ function needsHeartbeat(member, now) {
   return !isOnline(member, now) || now - Date.parse(member.lastSeenAt) >= PRESENCE_REFRESH_MS;
 }
 
+const agentActivity = status => status === 'running' ? 'generating' : status === 'idle' ? 'idle' : 'unknown';
+const memberActivity = (member, now) => !isOnline(member, now) ? 'offline'
+  : ['generating', 'idle'].includes(member.activity) ? member.activity : 'unknown';
+
 function mentionIndex(members) {
   const ids = new Map(), names = new Map(), lengths = new Set();
   function add(map, label, id) {
@@ -318,9 +332,11 @@ function resolveMessageTargets(state, messageText, to) {
   return { ...(to ? { to } : {}), mentions: [...mentions], ...(unresolved ? { unresolvedMentions: true } : {}) };
 }
 
-function makeMessage(state, actor, { text: body, topic, to }) {
+function makeMessage(state, actor, { text: body, topic, to, signal }, threadId) {
+  if (signal) to = signalTarget(state, actor, signal, to, threadId);
   return {
     id: randomUUID(), senderId: actor, ...resolveMessageTargets(state, body ?? '', to),
+    ...(signal ? { signal } : {}),
     sequence: state.revision + 1, text: body ?? `Thread invitation: ${topic}`, createdAt: new Date().toISOString()
   };
 }
@@ -458,7 +474,7 @@ function memberRoles(architecture, member) {
 // Only project declared public fields, never arbitrary metadata from another writer.
 function memberView(state, member, now, full = false) {
   const { memberId, instanceId, agentId, displayName = '', projectName = '', conversationName = '', introduction = '', capabilities = [] } = member;
-  const view = { memberId, instanceId, agentId, displayName, ...memberRoles(state.architecture, member), online: isOnline(member, now) };
+  const view = { memberId, instanceId, agentId, displayName, ...memberRoles(state.architecture, member), online: isOnline(member, now), activity: memberActivity(member, now) };
   if (projectName) view.projectName = projectName;
   if (conversationName) view.conversationName = conversationName;
   const policy = state.policies?.[memberId];
@@ -620,11 +636,12 @@ export function createCollaboration(config = {}, services = {}) {
       const conversationName = patch.conversationName ?? old.conversationName ?? '';
       const profileChanged = !existing || displayName !== old.displayName || projectName !== old.projectName || conversationName !== old.conversationName || role !== old.role || introduction !== old.introduction || JSON.stringify(capabilities) !== JSON.stringify(old.capabilities || []);
       const now = Date.now();
-      if (!profileChanged && !needsHeartbeat(old, now)) return { changed: false, value: old };
+      const activity = agentActivity(services.agents?.get?.(agentId)?.status);
+      if (!profileChanged && activity === old.activity && !needsHeartbeat(old, now)) return { changed: false, value: old };
       const member = {
         memberId, instanceId: identity.instanceId, agentId: String(agentId), enrolled: true,
         displayName, projectName, conversationName, role, introduction,
-        capabilities, lastSeenAt: new Date(now).toISOString(), presenceTtlSeconds: PRESENCE_TTL_SECONDS, online: true
+        capabilities, activity, lastSeenAt: new Date(now).toISOString(), presenceTtlSeconds: PRESENCE_TTL_SECONDS, online: true
       };
       state.members[memberId] = member;
       return { changed: true, value: member };
@@ -647,7 +664,24 @@ export function createCollaboration(config = {}, services = {}) {
       // A new Agent for this Session may have registered while disposal waited for the lock.
       if (!member || member.online === false || isLive?.()) return { changed: false, value: member || null };
       member.online = false;
+      member.activity = 'offline';
       return { changed: true, value: member };
+    });
+  }
+
+  async function refreshActivity(agent) {
+    if (!isEnrolled(agent.id)) return;
+    await store.updateSnapshot(state => {
+      if (!isEnrolled(agent.id)) return { changed: false };
+      const member = ownMember(state, memberKey(agent.id));
+      if (!member) return { changed: false };
+      // Re-sample under the lock: queued status events must not overwrite a
+      // newer transition or revive an Agent that has already been disposed.
+      const live = services.agents?.get ? services.agents.get(agent.id) : agent;
+      const activity = live ? agentActivity(live.status) : 'offline';
+      if (member.activity === activity && member.online === Boolean(live)) return { changed: false };
+      Object.assign(member, { activity, online: Boolean(live), lastSeenAt: new Date().toISOString() });
+      return { changed: true };
     });
   }
 
@@ -691,26 +725,27 @@ export function createCollaboration(config = {}, services = {}) {
       // empty registry is meaningful: the last local Agent may have exited.
       const live = typeof agents === 'function' ? agents() : agents;
       if (disposed && selection?.size !== 0) return { changed: false };
-      const normalized = Array.from(live, agent => ({ id: String(agent.id), memberId: memberKey(agent.id) }))
+      const normalized = Array.from(live, agent => ({ id: String(agent.id), memberId: memberKey(agent.id), activity: agentActivity(agent.status) }))
         .filter(({ id }) => selection ? selection.has(id) : isEnrolled(id));
       const seen = new Set(normalized.map(item => item.memberId));
       const now = Date.now();
       const time = new Date(now).toISOString();
       let changed = selection ? publishSelection(state, selection) : false;
-      for (const { id: agentId, memberId } of normalized) {
+      for (const { id: agentId, memberId, activity } of normalized) {
         const old = state.members[memberId] || {};
-        if (old.enrolled === true && !needsHeartbeat(old, now)) continue;
+        if (old.enrolled === true && old.activity === activity && !needsHeartbeat(old, now)) continue;
         state.members[memberId] = {
           memberId, instanceId: identity.instanceId, agentId, enrolled: true,
           displayName: old.displayName || identity.displayName, projectName: old.projectName ?? '', conversationName: old.conversationName ?? '', role: old.role || '',
           introduction: old.introduction || '', capabilities: old.capabilities || [],
-          lastSeenAt: time, presenceTtlSeconds: PRESENCE_TTL_SECONDS, online: true
+          activity, lastSeenAt: time, presenceTtlSeconds: PRESENCE_TTL_SECONDS, online: true
         };
         changed = true;
       }
       for (const member of Object.values(state.members)) {
         if (member.instanceId === identity.instanceId && member.enrolled === true && member.online !== false && !seen.has(member.memberId)) {
           member.online = false;
+          member.activity = 'offline';
           changed = true;
         }
       }
@@ -818,7 +853,7 @@ export function createCollaboration(config = {}, services = {}) {
         const state = await store.read();
         const now = Date.now();
         const page = paginateMembers(state, args, now, member => ({
-          memberId: member.memberId, displayName: member.displayName ?? '', ...memberRoles(state.architecture, member), online: isOnline(member, now)
+          memberId: member.memberId, displayName: member.displayName ?? '', ...memberRoles(state.architecture, member), online: isOnline(member, now), activity: memberActivity(member, now)
         }));
         return { architecture: publicArchitecture(state.architecture), ...page };
       }
@@ -892,7 +927,7 @@ export function createCollaboration(config = {}, services = {}) {
         const state = await store.read();
         const task = state.tasks.find(row => row.id === args.taskId);
         if (!task) throw new CollabError('NOT_FOUND', 'Task not found.');
-        return { ...task, status: taskStatus(task), unmetDependencies: unmetDependencies(task, taskIndex(state.tasks)) };
+        return { ...task, status: taskStatus(task), deliveryMode: task.deliveryMode ?? 'append', unmetDependencies: unmetDependencies(task, taskIndex(state.tasks)) };
       }
       const operationId = text(args.operationId, 'operationId', 120, true);
       const request = taskRequest(actor, operationId, args);
@@ -903,7 +938,7 @@ export function createCollaboration(config = {}, services = {}) {
           const owner = resolveTaskOwner(state, data.ownerAgentId, data.ownerInstanceId, agentId);
           const task = {
             id: randomUUID(), revision: 1, sequence: state.revision + 1,
-            description: '', status: 'pending', blockedBy: [], writeScopes: [], ...fields, ...owner,
+            description: '', status: 'pending', deliveryMode: 'append', blockedBy: [], writeScopes: [], ...fields, ...owner,
             createdBy: actor, updatedBy: actor, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString()
           };
           assertAcyclic(state.tasks, task.id, task.blockedBy);
@@ -955,6 +990,9 @@ export function createCollaboration(config = {}, services = {}) {
 
     if (tool === 'team_talk') {
       const action = args.action;
+      if (args.signal !== undefined && !['start', 'brainstorm', 'send', 'reply'].includes(action)) {
+        throw new CollabError('INVALID_INPUT', 'signal is only supported when sending a message.');
+      }
       if (args.unreadOnly !== undefined && (action !== 'inbox' || typeof args.unreadOnly !== 'boolean')) {
         throw new CollabError('INVALID_INPUT', 'unreadOnly is a boolean for inbox only.');
       }
@@ -1016,10 +1054,10 @@ export function createCollaboration(config = {}, services = {}) {
           const { participants, topic } = fields;
           for (const memberId of participants) if (!ownMember(state, memberId)) throw new CollabError('NOT_FOUND', `Participant ${memberId} is not a known team member.`);
           const thread = { id: randomUUID(), sequence: state.revision + 1, topic, kind: action === 'brainstorm' ? 'brainstorm' : 'discussion', status: 'open', participants, createdBy: actor, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), messages: [] };
-          if (fields.text || participants.length || fields.to !== undefined) {
+          if (fields.text || fields.signal || participants.length || fields.to !== undefined) {
             const totalMessages = state.threads.reduce((sum, row) => sum + row.messages.length, 0);
             if (totalMessages >= MAX_MESSAGES_TOTAL) throw new CollabError('TEAM_LIMIT', `Team message limit reached (${MAX_MESSAGES_TOTAL}).`);
-            thread.messages.push(makeMessage(state, actor, fields));
+            thread.messages.push(makeMessage(state, actor, fields, thread.id));
           }
           state.threads.push(thread);
           return thread;
@@ -1031,7 +1069,7 @@ export function createCollaboration(config = {}, services = {}) {
           if (thread.messages.length >= MAX_MESSAGES_PER_THREAD) throw new CollabError('THREAD_LIMIT', `Thread message limit reached (${MAX_MESSAGES_PER_THREAD}). Start a new thread to continue.`);
           const totalMessages = state.threads.reduce((sum, row) => sum + row.messages.length, 0);
           if (totalMessages >= MAX_MESSAGES_TOTAL) throw new CollabError('TEAM_LIMIT', `Team message limit reached (${MAX_MESSAGES_TOTAL}).`);
-          const message = makeMessage(state, actor, fields);
+          const message = makeMessage(state, actor, fields, thread.id);
           thread.messages.push(message);
           thread.updatedAt = message.createdAt;
           return message;
@@ -1143,5 +1181,5 @@ export function createCollaboration(config = {}, services = {}) {
 
   return { identity, store, configured: Boolean(store), dispose() { disposed = true; },
     get enrolledSessionIds() { return [...enrolledSessionIds]; }, setEnrollment,
-    isEnrolled, perform, editMember, touch, touchMany, markOffline };
+    isEnrolled, perform, editMember, touch, touchMany, markOffline, refreshActivity };
 }

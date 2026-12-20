@@ -2,6 +2,7 @@ import { mkdir, open, readFile, rename, rm, readdir, statfs, lstat } from 'node:
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { validSignal } from './signals.js';
 
 const FORMAT = 1;
 // Fail closed even on older Hosts: a retired store is not a format-1 team.
@@ -127,6 +128,7 @@ export class TeamStore {
         && typeof task.title === 'string' && task.title.length > 0 && task.title.length <= 160
         && (task.description === undefined || (typeof task.description === 'string' && task.description.length <= 5000))
         && (task.status === undefined || ['pending', 'in_progress', 'blocked', 'completed', 'cancelled'].includes(task.status))
+        && (task.deliveryMode === undefined || ['append', 'interrupt'].includes(task.deliveryMode))
         && (task.ownerAgentId === undefined || typeof task.ownerAgentId === 'string')
         && (task.ownerInstanceId === undefined || typeof task.ownerInstanceId === 'string')
         && typeof task.createdBy === 'string' && task.createdBy.length > 0
@@ -148,8 +150,10 @@ export class TeamStore {
         && (member.capabilities === undefined || validList(member.capabilities, 'capabilities'))
         && (member.lastSeenAt === undefined || (typeof member.lastSeenAt === 'string' && Number.isFinite(Date.parse(member.lastSeenAt))))
         && (member.presenceTtlSeconds === undefined || (Number.isFinite(member.presenceTtlSeconds) && member.presenceTtlSeconds > 0))
+        && (member.activity === undefined || ['generating', 'idle', 'offline', 'unknown'].includes(member.activity))
         && (member.online === undefined || typeof member.online === 'boolean');
       const validMessage = message => message && typeof message.id === 'string' && message.id.length > 0
+        && (message.signal === undefined || validSignal(message.signal))
         && typeof message.senderId === 'string' && message.senderId.length > 0
         && typeof message.text === 'string' && message.text.length <= 4000
         && typeof message.createdAt === 'string' && Number.isFinite(Date.parse(message.createdAt))

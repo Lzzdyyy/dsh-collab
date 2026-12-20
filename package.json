@@ -14,7 +14,7 @@
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "setup.js", "directories.js", "web.js", "store.js", "collaboration.js", "dispatcher.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
+  "files": ["index.js", "client.js", "setup.js", "directories.js", "web.js", "store.js", "signals.js", "collaboration.js", "dispatcher.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-settings"] }
