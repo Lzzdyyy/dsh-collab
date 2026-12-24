@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { CollabError, TeamStore, requireIdleWorkspace } from './store.js';
 import { directoryActions } from './directories.js';
+import { wakeKinds } from './dispatcher.js';
 
 const idPattern = /^[a-zA-Z0-9._-]{1,80}$/;
 const wizardDir = /^team-[0-9a-f-]{36}$/;
@@ -90,29 +91,65 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
   const canSave = () => !fromEnv && ctx.fiber?.entry !== undefined && typeof editor()?.edit === 'function';
   function service(key) { try { return ctx.get(key); } catch { return undefined; } }
   const enrollmentScope = { teamDir: config.teamDir || '', teamId: effectiveTeamId || '', instanceId: config.instanceId || '' };
-  const enrollmentBaseline = JSON.stringify([config.enrolledSessionIds, config.enrollmentScope]);
+  const enrollmentKey = c => JSON.stringify([c.enrolledSessionIds, c.enrollmentScope, c.dispatcherMainAgentId,
+    c.dispatcherModelProvider, c.dispatcherModel, c.dispatcherWakeOn, c.dispatcherAfterRevision]);
+  const enrollmentBaseline = enrollmentKey(config);
+  const triageAllowed = Boolean(wakeKinds(config)?.has('triage'));
+  const clean = value => typeof value === 'string' ? value.trim() : '';
+  const sessionId = clean(config.dispatcherMainAgentId), provider = clean(config.dispatcherModelProvider), model = clean(config.dispatcherModel);
+  const triage = sessionId && provider && model ? { sessionId, provider, model } : null;
+  const noTriage = { dispatcherMainAgentId: '', dispatcherModelProvider: '', dispatcherModel: '', dispatcherAfterRevision: 0 };
+  // Project only public IDs and labels. No provider settings, credentials or model calls.
+  function choices(rows) {
+    return rows.filter(row => row?.id && clean(row.id) === row.id && row.id.length <= 512)
+      .map(row => ({ id: row.id, name: clean(row.name).slice(0, 160) || row.id }));
+  }
+  function providers() {
+    const llm = service('llm');
+    if (triageAllowed && llm?.stream && llm.listModels) try { return choices(llm.listProviders()); } catch {}
+    return [];
+  }
+  async function models(id) {
+    if (!providers().some(row => row.id === id)) fail('MODEL_UNAVAILABLE', 'Select a registered provider.');
+    // A stalled catalog must not hold the setup save gate indefinitely.
+    let timer;
+    try {
+      const timeout = new Promise((_, reject) => { timer = setTimeout(reject, 8000); });
+      return choices(await Promise.race([service('llm').listModels(id), timeout]));
+    }
+    catch { fail('MODEL_UNAVAILABLE', 'Cannot read the provider catalog.'); }
+    finally { clearTimeout(timer); }
+  }
   function enrolledIds() {
     if (Array.isArray(collab?.enrolledSessionIds)) return [...collab.enrolledSessionIds];
     if (!config.enrollmentScope || Object.keys(enrollmentScope).some(key => config.enrollmentScope[key] !== enrollmentScope[key])) return [];
     return Array.isArray(config.enrolledSessionIds) ? [...config.enrolledSessionIds] : [];
   }
   const userSession = header => header && !['subagent', 'side'].includes(header.origin) && !(header.delegationDepth > 0);
-  async function sessionChoices({ labels = true } = {}) {
+  // DSH keeps archived sessions in both the live registry and workspace membership.
+  const archive = () => new Set(service('workspaceRegistry')?.archivedSessionIds);
+  async function sessionChoices({ validateIds, knownTitleIds, localTitlesOnly } = {}) {
     const rows = new Map();
+    const hidden = archive();
+    // A client hint can only skip title work, never add or admit a candidate.
+    const titled = new Set(Array.isArray(knownTitleIds) ? knownTitleIds.slice(0, 500) : []);
     let partial = false;
     try {
       for (const agent of (service('agents')?.list?.() || [])) {
         if (!userSession(agent.session?.header)) continue;
         const id = agent.id;
-        if (typeof id !== 'string' || !id || id.length > 160 || id.trim() !== id) continue;
+        if (typeof id !== 'string' || !id || id.length > 160 || id.trim() !== id || hidden.has(id)) continue;
         const row = { id, live: true };
-        if (labels) try {
+        if (!validateIds) try {
           const title = service('sessionTitle')?.get?.(agent.session)?.title;
           if (typeof title === 'string') row.conversationName = title;
         } catch { partial = true; }
         rows.set(id, row);
       }
     } catch { partial = true; }
+    // A save only validates new IDs. Live user sessions have already passed
+    // the same eligibility checks; only offline choices need the full catalog.
+    if (validateIds?.every(id => rows.has(id))) return new Set(rows.keys());
     const query = service('sessionQuery');
     try {
       if (!query?.listSessions) partial = true;
@@ -120,13 +157,15 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
       for (const record of records || []) {
         if (!userSession(record.header) || (!record.live && (!record.persisted || record.formatStatus === 'migration-required'))) continue;
         const id = record.header.id;
-        if (typeof id === 'string' && id && id.length <= 160 && id.trim() === id && !rows.has(id)) rows.set(id, { id, live: Boolean(record.live) });
+        if (typeof id === 'string' && id && id.length <= 160 && id.trim() === id && !hidden.has(id) && !rows.has(id)) rows.set(id, { id, live: Boolean(record.live) });
       }
     } catch { partial = true; }
     // Saving revalidates identity only; don't read every conversation title twice.
-    if (!labels) return new Set([...rows.keys(), ...enrolledIds()]);
-    const ids = [...rows.keys()].filter(id => !rows.get(id).conversationName);
-    const deadline = AbortSignal.timeout(5000);
+    if (validateIds) return new Set(rows.keys());
+    // A ready DSH sidebar already has title projections. Folding cold logs is
+    // reserved for explicit reloads and clients without a usable snapshot.
+    const ids = localTitlesOnly === true ? [] : [...rows.keys()].filter(id => !rows.get(id).conversationName && !titled.has(id));
+    const deadline = ids.length ? AbortSignal.timeout(5000) : null;
     for (let start = 0; start < ids.length; start += 50) {
       try {
         if (deadline.aborted || !query?.readTitleSnapshots) { partial = true; break; }
@@ -142,9 +181,14 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
         for (const id of workspace.sessionIds || []) if (rows.has(id)) rows.get(id).projectName = workspace.title || '';
       }
     } catch { partial = true; }
-    for (const id of enrolledIds()) if (!rows.has(id)) rows.set(id, { id, live: false, unavailable: true });
+    const savedIds = enrolledIds();
+    for (const id of savedIds) if (!rows.has(id)) rows.set(id, { id, live: false, unavailable: true });
+    // Titles may take seconds. Recheck before returning even the fallback rows.
+    const archived = archive();
+    for (const id of archived) rows.delete(id);
     return { sessions: [...rows.values()].sort((a, b) => (a.conversationName || a.id).localeCompare(b.conversationName || b.id)),
-      enrolledSessionIds: enrolledIds(), ...(partial ? { partial: true } : {}) };
+      enrolledSessionIds: savedIds, archivedEnrolledSessionIds: savedIds.filter(id => archived.has(id)),
+      providers: providers(), ...(partial ? { partial: true } : {}) };
   }
   async function localTeams() {
     const teams = [];
@@ -188,13 +232,14 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
     const configured = Boolean(collab?.configured ?? (config.teamDir && effectiveTeamId && idPattern.test(config.instanceId || '')));
     const result = { configured, writable: canSave(), fromEnv: Boolean(fromEnv), defaultDir, defaultWorkDir,
       canPick: folders.canPick, canOpen: folders.canOpen, localTeams: coordinates(config) || fromEnv ? [] : await localTeams(),
-      enrolledSessionIds: enrolledIds() };
+      enrolledSessionIds: enrolledIds(), triage, triageAllowed, triageNewOnly: true };
     for (const key of ['instanceId', 'teamId', 'teamDir', 'displayName']) if (typeof config[key] === 'string') result[key] = config[key];
     if (coordinates(config)) {
       if (typeof effectiveTeamId === 'string') result.teamId = effectiveTeamId;
       try {
-        const store = new TeamStore(config.teamDir, effectiveTeamId);
-        const state = await store.read({ existingOnly: true });
+        const store = collab?.store instanceof TeamStore && collab.store.teamId === effectiveTeamId && collab.store.dir === config.teamDir
+          ? collab.store : new TeamStore(config.teamDir, effectiveTeamId);
+        const state = await store.read({ existingOnly: true, readOnly: true });
         result.workDir = state.workDir ?? store.dir;
         result.legacyWorkDir = !state.workDir;
         result.teamName = state.teamName || '';
@@ -208,15 +253,16 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
     }
     return result;
   }
-  async function persist(patch, compareEnrollment = false) {
+  async function persist(patch, compareEnrollment = false, validate) {
     await editor().edit(ctx.fiber.entry, current => {
       // The editor may observe a newer profile than this Host incarnation.
       if (['teamDir', 'teamId', 'instanceId'].some(key => (current[key] ?? '') !== (config[key] ?? ''))) {
         fail('SETUP_BUSY', 'Connection configuration changed. Reload the setup panel before retrying.');
       }
-      if (compareEnrollment && JSON.stringify([current.enrolledSessionIds, current.enrollmentScope]) !== enrollmentBaseline) {
+      if (compareEnrollment && enrollmentKey(current) !== enrollmentBaseline) {
         fail('SETUP_BUSY', 'Session selection changed. Reload the setup panel before retrying.');
       }
+      validate?.();
       return { ...current, ...patch };
     });
     saved = true;
@@ -270,7 +316,8 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
     if (body.action === 'status') return status();
     if (body.action === 'pick_directory') return directoryActions(ctx).pick(signal ?? AbortSignal.timeout(120000));
     if (body.action === 'open_directory') return directoryActions(ctx).open(config.teamDir);
-    if (body.action === 'list_sessions') return sessionChoices();
+    if (body.action === 'list_sessions') return sessionChoices({ knownTitleIds: body.knownTitleIds, localTitlesOnly: body.localTitlesOnly });
+    if (body.action === 'list_models') return { models: await models(body.provider) };
     if (body.action === 'set_sessions') {
       if (fromEnv) fail('ENV_CONFIG_READ_ONLY', 'This connection is supplied by environment variables.');
       if (!canSave()) fail('CONFIG_UNAVAILABLE', 'Configuration cannot be saved in this profile.');
@@ -279,15 +326,39 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
       if (!Array.isArray(body.sessionIds) || body.sessionIds.length > 200 || body.sessionIds.some(id => typeof id !== 'string' || id.length < 1 || id.length > 160)) fail('INVALID_INPUT', 'Choose valid sessions.');
       busy = true;
       try {
-        // A stale browser tab must not persist selection changes after a move.
-        if (collab?.store) await collab.store.read({ existingOnly: true });
         const ids = [...new Set(body.sessionIds)];
         const previous = new Set(enrolledIds());
-        if (ids.some(id => !previous.has(id))) {
-          const allowed = await sessionChoices({ labels: false });
-          if (ids.some(id => !allowed.has(id))) fail('NO_SESSION', 'Choose a session listed by this Host.');
+        const added = ids.filter(id => !previous.has(id));
+        if (added.length) {
+          const allowed = await sessionChoices({ validateIds: added });
+          if (added.some(id => !allowed.has(id))) fail('NO_SESSION', 'Choose a session listed by this Host.');
         }
-        const result = await persist({ enrolledSessionIds: ids, enrollmentScope }, true);
+        const patch = { enrolledSessionIds: ids, enrollmentScope };
+        // Removing the recipient revokes the route even for older clients. Never
+        // reactivate a dormant listener through an unrelated membership edit.
+        if (body.triage === null || (body.triage === undefined && sessionId && (!previous.has(sessionId) || !ids.includes(sessionId)))) {
+          Object.assign(patch, noTriage);
+        } else if (body.triage !== undefined) {
+          const choice = body.triage;
+          if (!triageAllowed || !ids.includes(choice.sessionId) || !clean(choice.model)) fail('INVALID_INPUT', 'Choose an enrolled session and model.');
+          if (!(await models(choice.provider)).some(row => row.id === choice.model)) fail('MODEL_UNAVAILABLE', 'Choose a listed model.');
+          Object.assign(patch, { dispatcherMainAgentId: choice.sessionId, dispatcherModelProvider: choice.provider, dispatcherModel: choice.model });
+        }
+        // Recheck after any slow session/model lookups, before saving a stale team.
+        const snapshot = await collab?.store?.read({ existingOnly: true });
+        // Persist the consent boundary with the route, not in a separate shared
+        // write. An ordinary restart must still process subsequent offline posts.
+        if (body.triage && (body.triage.sessionId !== sessionId || body.triage.provider !== provider || body.triage.model !== model || !previous.has(sessionId))) {
+          if (!Number.isSafeInteger(snapshot?.revision)) fail('NOT_CONFIGURED', 'Cannot establish the start of public triage.');
+          patch.dispatcherAfterRevision = snapshot.revision;
+        }
+        const result = await persist(patch, true, () => {
+          // Existing archived selections may be retained or revoked, never newly admitted.
+          const archived = archive();
+          if (ids.some(id => !previous.has(id) && archived.has(id)) || archived.has(body.triage?.sessionId)) {
+            fail('NO_SESSION', 'Archived sessions cannot be selected. Reload the session list.');
+          }
+        });
         await collab.setEnrollment(ids);
         return { ...result, enrolledSessionIds: ids };
       } finally { busy = false; }
@@ -303,7 +374,7 @@ export function createSetup({ ctx, config = {}, collab, root = defaultRoot(), fr
       if (body.action === 'disconnect') {
         if (!coordinates(config)) fail('NOT_CONFIGURED', 'This instance is not connected.');
         if (body.instanceId !== config.instanceId || body.teamId !== effectiveTeamId) fail('CONFIRMATION_REQUIRED', 'Confirm the current instanceId and teamId before disconnecting.');
-        const result = await persist({ teamDir: '', teamId: '', instanceId: config.instanceId || '', enrolledSessionIds: [], enrollmentScope: { teamDir: '', teamId: '', instanceId: config.instanceId || '' } }, true);
+        const result = await persist({ teamDir: '', teamId: '', instanceId: config.instanceId || '', enrolledSessionIds: [], ...(sessionId ? noTriage : {}), enrollmentScope: { teamDir: '', teamId: '', instanceId: config.instanceId || '' } }, true);
         try { await collab?.setEnrollment?.([], { disconnect: true }); }
         catch (error) { if (!['TEAM_MOVED','MIGRATION_PENDING'].includes(error.code)) throw error; }
         return result;

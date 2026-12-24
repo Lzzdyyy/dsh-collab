@@ -149,6 +149,46 @@ test('enrollment keeps offline work on restart, skips pre-join history, and gate
   assert.doesNotMatch(received[1].content[0].text,/unprocessed/);
 });
 
+test('a retired Host cannot clear a newer roster while waiting for the write lock; explicit disconnect still clears it',async t=>{
+  const f=await fixture();t.after(f.cleanup);
+  const config={teamDir:f.dir,teamId:'test-team',instanceId:'instance-b'};
+  const old=createCollaboration(config),next=createCollaboration(config);
+  await old.setEnrollment(['old']);
+  const update=old.store.updateSnapshot.bind(old.store);
+  old.store.updateSnapshot=async change=>{
+    old.dispose();
+    await next.setEnrollment(['new']);
+    return update(change);
+  };
+  await old.setEnrollment([]);
+  assert.equal((await next.store.read()).members['instance-b:new'].enrolled,true);
+  old.store.updateSnapshot=update;
+  await old.setEnrollment([],{disconnect:true});
+  assert.equal((await next.store.read()).members['instance-b:new'].enrolled,false);
+});
+
+test('archiving a live enrolled session pauses presence, assigned work and public classification without revoking it',async t=>{
+  const f=await fixture();t.after(f.cleanup);
+  const id='agent-b',target='instance-b:agent-b',received=[],classified=[];
+  const live={id,followup:m=>received.push(m)},agents={list:()=>[live],get:key=>key===id?live:undefined};
+  const workspaceRegistry={archivedSessionIds:[id]};
+  const config={teamDir:f.dir,teamId:'test-team',instanceId:'instance-b',dispatcherMainAgentId:id,dispatcherModelProvider:'local',dispatcherModel:'tiny'};
+  const b=createCollaboration(config,{agents,workspaceRegistry});
+  await b.setEnrollment([id]);await b.refreshActivity(live);
+  assert.equal(b.isEnrolled(id),true);assert.equal((await b.store.read()).members[target].online,false);
+  const llm={async *stream(input){classified.push(input);yield {type:'text-delta',text:'{"notify":false}'};}};
+  let clock=0;
+  const dispatcher=createInboxDispatcher({store:b.store,identity:b.identity,config,llm,agents,isEnrolled:b.canReceive,now:()=>clock});
+  t.after(()=>dispatcher.stop());
+  await f.a.perform('team_task',{action:'create',operationId:'defer',title:'Deferred',ownerAgentId:target},f.agentA);
+  await f.a.perform('team_talk',{action:'start',topic:'Public',message:'Question',operationId:'public'},f.agentA);
+  await dispatcher.scanNow(true);assert.equal(received.length,0);assert.equal(classified.length,0);
+  workspaceRegistry.archivedSessionIds=[];await b.touchMany(agents.list());
+  await dispatcher.scanNow(true);clock=10001;await dispatcher.scanNow(true);
+  assert.equal(received.length,1);assert.equal(classified.length,1);
+  assert.equal((await b.store.read()).members[target].online,true);
+});
+
 test('member profile preserves project and conversation labels across presence refresh', async t => {
   const f = await fixture(); t.after(f.cleanup);
   await f.a.touch('agent-a', { displayName: '主实例', projectName: '支付重构', conversationName: 'API 评审' }, 'profile-labels');
@@ -1154,11 +1194,14 @@ test('burst batches preserve event IDs, original text and a bounded cursor acros
   assert.equal((await f.b.store.read()).delivery.messageCursors[f.recipient], rows[4].sequence);
   assert.equal(f.received[0].match(/eventId: message:/g).length, 5);
   assert.doesNotMatch(f.received[0], /item 5/);
-  f.advance(9999);
+  f.advance(249);
   await d.scanNow();
   assert.equal(f.received.length, 1);
   f.advance(1);
-  await d.scanNow();
+  await Promise.all([d.scanNow(), d.scanNow(true)]);
+  assert.equal(f.received.length, 2);
+  f.advance(9750);
+  await d.scanNow(true);
   assert.equal(f.received.length, 2);
   assert.equal((await f.b.store.read()).delivery.messageCursors[f.recipient], rows[6].sequence);
   const all = f.received.join('\n');
@@ -1933,8 +1976,60 @@ async function triageFixture(t, stream) {
   t.after(() => dispatcher.stop());
   const scan = (elapsed = 0) => { clock += elapsed; return dispatcher.scanNow(); };
   const cursor = async () => (await f.b.store.read()).delivery?.classifierCursors?.['instance-b'];
-  return { ...f, dispatcher, agents, scan, cursor };
+  return { ...f, dispatcher, agents, scan, cursor, advanceClock: ms => { clock += ms; } };
 }
+
+test('a new scan delivers a steer before public classification finishes and reuses that decision', { timeout: 3000 }, async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const f = await triageFixture(t, async function* () {
+    started.resolve();
+    await finish.promise;
+    yield { type:'text-delta', text:'{"notify":true}' };
+  });
+  t.after(() => finish.resolve());
+  f.live.steer = input => f.received.push(input.content[0].text);
+  await f.post('ordinary public post');
+  const first = f.scan();
+  await started.promise;
+  await f.a.perform('team_task', {action:'create', title:'urgent task', ownerAgentId:f.recipient, operationId:'priority', deliveryMode:'interrupt'}, f.agentA);
+  await Promise.all([first, f.scan()]);
+  assert.equal(f.received.length, 1);
+  assert.match(f.received[0], /urgent task/);
+  finish.resolve();
+  await f.scan(10001);
+  assert.equal(f.calls.length, 1);
+  assert.match(f.received[1], /ordinary public post/);
+});
+
+test('classifier re-arms the nearest deadline without waiting for a poll or another post', { timeout: 3000 }, async t => {
+  const retried = Promise.withResolvers();
+  const f = await triageFixture(t, async function* () {
+    if (f.calls.length === 2) retried.resolve();
+    throw new Error('model offline');
+  });
+  await f.post('retry this');
+  // Capture only the retry deadline. A normal scan one millisecond before it
+  // advances the injected clock but must not consume a second model call.
+  const timeout = globalThis.setTimeout;
+  const timers = [];
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    const handle = timeout(fn, ms, ...args);
+    if (ms === 30000 || ms === 60000) timers.push({ fn, ms, handle });
+    return handle;
+  });
+  await f.dispatcher.start();
+  await f.scan(0);
+  await f.scan(29999);
+  assert.equal(f.calls.length, 1);
+  assert.equal(timers[0].ms, 30000);
+  f.advanceClock(1);
+  clearTimeout(timers[0].handle);
+  timers[0].fn();
+  await retried.promise;
+  await f.scan(0);
+  assert.equal(f.calls.length, 2);
+  assert.equal(timers.at(-1).ms, 60000);
+});
 
 test('triage retry backs off, preserves direct routing, and moves past one bad public post', async t => {
   const f = await triageFixture(t, async function* (input) {
@@ -2953,6 +3048,32 @@ test('explicit workspace session creation binds only the new session to canonica
   assert.equal(createdSessions.length, 2);
 });
 
+test('environment workspaces resolve the primary directory and attach only a newly created session', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const attached = [], created = [];
+  const workspace = { id:'w', title:'Example', defaultEnvironmentId:'env',
+    get path() { throw new Error('legacy path must not be read'); },
+    async attachSession(id) { attached.push(id); } };
+  const workspaceRegistry = { resolveByPath:async () => workspace, environments:{
+    mainDirectory(id) { assert.equal(id, 'env'); return f.dir; }
+  } };
+  const agentLoop = { async create(id, options, meta) { assert.deepEqual(meta, {cwd:f.dir}); created.push(id); return {id}; } };
+  const team = createCollaboration({teamDir:f.dir,teamId:'test-team',instanceId:'instance-a',enrolledSessionIds:['agent-a']},{workspaceRegistry,agentLoop});
+  const run = action => team.perform('team_workspace',{action},f.agentA);
+  assert.equal((await run('map')).nativeWorkspace.path,f.dir);
+  assert.deepEqual(attached,[]);assert.deepEqual(created,[]);
+  const result = await run('create_session');
+  assert.deepEqual(attached,[result.sessionId]); assert.deepEqual(created,attached);
+  workspace.attachSession = async () => { throw new Error('not acknowledged'); };
+  const partial = await run('create_session');
+  assert.equal(partial.attachment,'unconfirmed');assert.equal(partial.sessionId,created[1]);assert.match(partial.note,/Do not retry/);
+  delete workspace.attachSession;
+  await assert.rejects(run('create_session'),{code:'WORKSPACE_UNAVAILABLE'});
+  delete workspaceRegistry.environments;
+  await assert.rejects(run('map'),{code:'WORKSPACE_UNAVAILABLE'});
+  assert.equal(created.length,2);
+});
+
 test('workspace session creation refuses before mutation when agentLoop is unavailable', async t => {
   const f = await fixture(); t.after(f.cleanup);
   let creations = 0;
@@ -3058,6 +3179,86 @@ test('lock release failure after successful work is explicit and preserves the o
     return { changed: false };
   }), error => error.code === 'STORE_RELEASE_FAILED' && error.details.cause === 'STORE_LOCK_LOST');
   assert.equal(JSON.parse(await readFile(ownerPath, 'utf8')).epoch, 'other');
+});
+
+test('board reads reuse only identical validated bytes, never drafts, stale policies or stale presence', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const { store } = f.a;
+  const view = () => store.read({ readOnly: true });
+  const who = 'instance-a:agent-a';
+  await f.a.touch('agent-a');
+  const published = [];
+  store.onPolicies = ({ policies }) => published.push(policies?.[who]?.access);
+  const first = await view();
+  assert.equal(await view(), first);
+  assert.throws(() => { first.members[who].online = false; }, TypeError);
+  const draft = await store.read();
+  draft.members[who].displayName = 'not committed';
+  assert.equal(await view(), first);
+  await assert.rejects(store.updateSnapshot(s => {
+    s.members[who].online = false;
+    throw new Error('rollback');
+  }), /rollback/);
+  assert.equal((await view()).members[who].online, true);
+  await f.b.store.updateSnapshot(s => {
+    s.members[who].online = false;
+    s.policies = { [who]: { access: 'read', revision: 1 } };
+    return { changed: true };
+  });
+  const changed = await view();
+  assert.equal(first.revision, changed.revision);
+  assert.equal(changed.members[who].online, false);
+  assert.equal(published.at(-1), 'read');
+  const file = store.statePath;
+  const fixed = new Date(1700000000000);
+  await utimes(file, fixed, fixed);
+  await view();
+  const bytes = (await readFile(file,'utf8')).replace('"access":"read"','"access":"oops"');
+  await writeFile(file, bytes);
+  await utimes(file, fixed, fixed);
+  await assert.rejects(view(), { code: 'CORRUPT_STORE' });
+  assert.equal(published.at(-1), 'read');
+  await assert.rejects(store.updateSnapshot(() => assert.fail('invalid draft')), { code: 'CORRUPT_STORE' });
+  assert.equal(await readFile(file, 'utf8'), bytes);
+});
+
+test('a failed local writer releases its queue and never bypasses another store’s lock', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const { store } = f.a;
+  const order = [];
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const first = store.updateSnapshot(async () => {
+    order.push(0); entered.resolve(); await release.promise; throw new Error('rollback');
+  });
+  await entered.promise;
+  const next = Array.from({ length: 8 }, (_, i) => store.updateSnapshot(async state => {
+    assert.equal((await stat(store.lockPath)).isDirectory(), true);
+    order.push(i + 1);
+    state.teamName = String(i + 1);
+    return { changed: true };
+  }));
+  release.resolve();
+  await assert.rejects(first, /rollback/);
+  await Promise.all(next);
+  assert.deepEqual(order, [0,1,2,3,4,5,6,7,8]);
+  assert.equal((await f.b.store.read()).teamName, '8');
+});
+
+test('timed-out local writes are removed, never applied when a slow transaction finishes', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const { store } = f.a;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const slow = store.updateSnapshot(async () => { entered.resolve(); await release.promise; return { changed: false }; });
+  await entered.promise;
+  let ran = false;
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const waiting = store.updateSnapshot(() => { ran = true; });
+    t.mock.timers.tick(2000);
+    await assert.rejects(waiting, { code: 'STORE_BUSY' });
+  } finally { t.mock.timers.reset(); release.resolve(); await slow; }
+  await store.updateSnapshot(() => ({ changed: false }));
+  assert.equal(ran, false);
 });
 
 test('simultaneous writes serialize without dropping tasks', async t => {
@@ -3341,17 +3542,37 @@ test('serialized state size has a hard byte limit', () => {
   assert.equal(JSON.parse(serializeState({ text: '你' }, 32)).text, '你');
 });
 
+test('the 8 MiB view cutoff limits reuse, not access to valid histories', async t => {
+  const f = await fixture(); t.after(f.cleanup);
+  const store = f.a.store;
+  const view = () => store.read({ readOnly: true });
+  const data = Buffer.from(serializeState(await store.read()));
+  const limit = 8 * 1024 * 1024;
+  const bytes = Buffer.alloc(limit + 1, 0x20); // trailing JSON whitespace
+  data.copy(bytes);
+  await writeFile(store.statePath, bytes.subarray(0, limit));
+  const atLimit = await view();
+  assert.equal(await view(), atLimit);
+  await writeFile(store.statePath, bytes);
+  const larger = await view();
+  assert.deepEqual(larger, atLimit);
+  assert.notEqual(await view(), larger);
+  await writeFile(store.statePath, bytes.subarray(0, limit));
+  assert.notEqual(await view(), atLimit);
+});
+
 test('oversized state files are rejected before JSON parsing', async t => {
   const f = await fixture(); t.after(f.cleanup);
   const handle = await open(f.a.store.statePath, 'w');
   try { await handle.truncate(64 * 1024 * 1024 + 1); } finally { await handle.close(); }
   await assert.rejects(f.a.store.read(), error => error.code === 'STORE_LIMIT' && error.details.bytes === 64 * 1024 * 1024 + 1);
+  await assert.rejects(f.a.store.read({ readOnly: true }), { code: 'STORE_LIMIT' });
   assert.equal((await stat(f.a.store.statePath)).size, 64 * 1024 * 1024 + 1);
 });
 
 test('bundle manifest includes every Host runtime module and resource', async () => {
   const manifest = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(manifest.engines?.dsh, '^0.3.0-rc.1');
+  assert.equal(manifest.engines?.dsh, '>=0.3.0-alpha.1 <0.4.0-0 || >=0.4.0-0 <=0.4.0');
   assert.equal(manifest.dsh?.bundle?.patch, './cordis.patch.yml');
   assert.equal(manifest.exports['./client'], './client.js');
   assert.equal(manifest.dsh.client.platform, 'web');

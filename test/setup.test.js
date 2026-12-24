@@ -254,6 +254,36 @@ test('session candidates merge live and offline user sessions, batch titles and 
   assert.doesNotMatch(JSON.stringify(result), /secret|private-path|cwd|persisted/);
 });
 
+test('archive registry excludes live, cold and fallback choices before title work; restore and remove are explicit',async t=>{
+  const f=await fixture(t);
+  const agents=[{id:'hot',session:{header:{},title:'private'}}];
+  const records=['cold','saved','normal','cached'].map(id=>({header:{id},persisted:true}));
+  const s=sessionFixture(f,{ids:['saved','unavailable'],agents,records});
+  const archived=s.services.workspaceRegistry.archivedSessionIds=['hot','cold','saved'];
+  s.services.sessionTitle.get=()=>assert.fail('should not read archived title');
+  const rows=await s.handler({action:'list_sessions',knownTitleIds:['cached','pretend']});
+  assert.deepEqual(rows.sessions.map(r=>r.id).sort(),['cached','normal','unavailable']);
+  assert.deepEqual(rows.archivedEnrolledSessionIds,['saved']);
+  assert.deepEqual(s.calls.batches,[['normal']]);
+  for(const id of ['hot','cold','pretend'])await assert.rejects(s.handler({action:'set_sessions',sessionIds:[id]}),{code:'NO_SESSION'});
+  assert.equal(f.profile.calls,0);
+  archived.splice(1,1);
+  assert.ok((await s.handler({action:'list_sessions'})).sessions.some(r=>r.id==='cold'));
+  await s.handler({action:'set_sessions',sessionIds:['cold','unavailable']});
+  assert.deepEqual(f.profile.value.enrolledSessionIds,['cold','unavailable']);
+});
+
+test('archive changes during title lookup and during config editor queue are rechecked',async t=>{
+  const f=await fixture(t),archived=[];
+  const s=sessionFixture(f,{records:[{header:{id:'race'},persisted:true}],query:{async readTitleSnapshots(){archived.push('race');return [];}},
+    edit:change=>{archived.push('race');change(f.profile.value);}});
+  s.services.workspaceRegistry.archivedSessionIds=archived;
+  assert.deepEqual((await s.handler({action:'list_sessions'})).sessions,[]);
+  archived.length=0;
+  await assert.rejects(s.handler({action:'set_sessions',sessionIds:['race']}),{code:'NO_SESSION'});
+  assert.deepEqual(s.calls.enrolled,[]);
+});
+
 test('partial listing preserves unavailable selections and permits keeping or removing them', async t => {
   const f = await fixture(t);
   const s = sessionFixture(f, { ids: ['gone'], query: { async listSessions() { throw new Error('offline'); } } });
@@ -262,6 +292,29 @@ test('partial listing preserves unavailable selections and permits keeping or re
   const next = sessionFixture(f, { ids: ['gone'] });
   assert.deepEqual(await next.handler({ action: 'set_sessions', sessionIds: [] }), { saved: true, enrolledSessionIds: [] });
   assert.deepEqual(f.profile.value.enrollmentScope, next.config.enrollmentScope);
+});
+
+test('saving eligible live sessions skips the corpus; mixed or excluded IDs still need validation', async t => {
+  const f = await fixture(t);
+  const agents = [{ id: 'live', session: { header: {} } }, { id: 'child', session: { header: { origin: 'subagent' } } }];
+  const records = [{ header: { id: 'cold' }, persisted: true }];
+  const live = sessionFixture(f, { ids: ['gone'], agents, records });
+  await live.handler({ action: 'set_sessions', sessionIds: ['gone', 'live'] });
+  assert.equal(live.calls.listed, 0);
+  assert.deepEqual(live.calls.enrolled[0].ids, ['gone', 'live']);
+  const mixed = sessionFixture(f, { agents, records });
+  await assert.rejects(mixed.handler({ action: 'set_sessions', sessionIds: ['live', 'child'] }), { code: 'NO_SESSION' });
+  await mixed.handler({ action: 'set_sessions', sessionIds: ['live', 'cold'] });
+  assert.equal(mixed.calls.listed, 2);
+  assert.deepEqual(mixed.calls.batches, []);
+  assert.deepEqual(mixed.calls.enrolled[0].ids, ['live', 'cold']);
+  const raced = sessionFixture(f, { agents, edit: change => {
+    raced.services.workspaceRegistry.archivedSessionIds = ['live'];
+    change(f.profile.value);
+  } });
+  await assert.rejects(raced.handler({ action: 'set_sessions', sessionIds: ['live'] }), { code: 'NO_SESSION' });
+  assert.equal(raced.calls.listed, 0);
+  assert.deepEqual(raced.calls.enrolled, []);
 });
 
 test('selection validates candidates and the 200 session limit, persists before awaiting admission', async t => {

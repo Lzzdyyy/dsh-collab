@@ -26,6 +26,17 @@ const validList = (items, field, limit = MAX_LIST_ITEMS) => Array.isArray(items)
   && items.every(value => typeof value === 'string' && value.length <= LIST_LENGTHS[field]);
 const LOCK_WAIT_MS = 2_000;
 const MAX_STATE_BYTES = 64 * 1024 * 1024;
+const MAX_VIEW_BYTES = 8 * 1024 * 1024;
+
+// JSON is acyclic, but legacy fields can be nested arbitrarily deeply.
+function freezeView(state) {
+  const pending = [state];
+  while (pending.length) {
+    const row = Object.freeze(pending.pop());
+    for (const value of Object.values(row)) if (value && typeof value === 'object') pending.push(value);
+  }
+  return state;
+}
 
 export class CollabError extends Error {
   constructor(code, message, details) {
@@ -51,7 +62,7 @@ const emptyState = teamId => ({ format: FORMAT, teamId, revision: 0, members: {}
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function serializeState(state, maxBytes = MAX_STATE_BYTES) {
-  const content = JSON.stringify(state, null, 2);
+  const content = JSON.stringify(state);
   const bytes = Buffer.byteLength(content, 'utf8');
   if (bytes > maxBytes) {
     throw new CollabError('STORE_LIMIT', `Serialized team state is ${bytes} bytes; the configured safety limit is ${maxBytes} bytes. Back up the team directory and reduce retained data before retrying.`, { bytes, maxBytes });
@@ -81,12 +92,29 @@ export class TeamStore {
     return new TeamStore(teamDir, state.teamId);
   }
 
-  async read({ existingOnly = false } = {}) {
-    return this.#read(existingOnly, false);
+  #view;
+  // Keep only bytes that passed every validator. Never retain mutable drafts:
+  // callers may edit them, including after a failed or unchanged transaction.
+  #validatedBytes;
+  // Large snapshots are never a resident cache. Share at most one validated,
+  // frozen result only while read-only calls overlap; every caller still reads
+  // its own file bytes, so a write cannot turn a new read into a stale hit.
+  #largeReaders = 0;
+  #largeView;
+
+  async read({ existingOnly = false, readOnly = false } = {}) {
+    return this.#read(existingOnly, false, this.statePath, false, { readOnly });
   }
 
-  async #read(existingOnly, discover, file = this.statePath, allowMarker = false) {
+  // The synchronous tool guard must never see a pending (or failed) edit.
+  // Detach only its small policy table, not the entire message history.
+  #publishPolicies(state) {
+    this.onPolicies?.({ revision: state.revision, policies: structuredClone(state.policies) });
+  }
+
+  async #read(existingOnly, discover, file = this.statePath, allowMarker = false, { readOnly = false, draftKey } = {}) {
     if (!existingOnly) await mkdir(this.dir, { recursive: true });
+    if (readOnly) this.#largeReaders += 1;
     let handle;
     try {
       handle = await open(file, 'r');
@@ -94,7 +122,25 @@ export class TeamStore {
       if (size > MAX_STATE_BYTES) {
         throw new CollabError('STORE_LIMIT', `Team state file is ${size} bytes; the safety limit is ${MAX_STATE_BYTES} bytes. Back up the team directory and reduce retained data before retrying.`, { bytes: size, maxBytes: MAX_STATE_BYTES });
       }
-      const state = JSON.parse(await handle.readFile({ encoding: 'utf8' }));
+      // Heartbeats, migrations and cursors need not bump revision; compare
+      // exact bytes, never timestamps. A scoped transaction can share frozen
+      // history, but its writable branch must always be a private deep copy.
+      const bytes = size <= MAX_VIEW_BYTES || readOnly ? await handle.readFile() : null;
+      if (bytes && bytes.length > MAX_STATE_BYTES) {
+        throw new CollabError('STORE_LIMIT', `Team state file exceeds the safety limit of ${MAX_STATE_BYTES} bytes.`, { bytes: bytes.length, maxBytes: MAX_STATE_BYTES });
+      }
+      if (readOnly && bytes.length > MAX_VIEW_BYTES && this.#largeView?.bytes.equals(bytes)) {
+        const { state } = this.#largeView;
+        this.#publishPolicies(state);
+        return state;
+      }
+      if ((readOnly || draftKey) && bytes && this.#view?.bytes.equals(bytes)) {
+        const { state } = this.#view;
+        this.#publishPolicies(state);
+        return readOnly ? state : { ...state, [draftKey]: structuredClone(state[draftKey]) };
+      }
+      if (readOnly) this.#view = undefined;
+      const state = JSON.parse(bytes ? bytes.toString('utf8') : await handle.readFile({ encoding: 'utf8' }));
       if (!state || typeof state !== 'object' || Array.isArray(state)) {
         throw new CollabError('CORRUPT_STORE', 'Team state must be a JSON object; data was left untouched.');
       }
@@ -105,6 +151,13 @@ export class TeamStore {
       }
       if (state.format !== FORMAT || (discover ? typeof state.teamId !== 'string' || !/^[a-zA-Z0-9._-]{1,80}$/.test(state.teamId) : state.teamId !== this.teamId)) {
         throw new CollabError('INCOMPATIBLE_STORE', 'Team data version or teamId does not match; refusing to modify it.');
+      }
+      // Reusing validation is safe only for identical on-disk bytes. A fresh
+      // parse still isolates every mutable read, even from abandoned drafts.
+      if (bytes && this.#validatedBytes?.equals(bytes)) {
+        if (readOnly) this.#view = { bytes: this.#validatedBytes, state: freezeView(state) };
+        this.#publishPolicies(state);
+        return state;
       }
       if (!Number.isSafeInteger(state.revision) || state.revision < 0 || !state.members || typeof state.members !== 'object' || Array.isArray(state.members) || !Array.isArray(state.tasks) || !Array.isArray(state.threads) || !Array.isArray(state.locks) || !Array.isArray(state.events) || (state.lockGenerations !== undefined && (!state.lockGenerations || typeof state.lockGenerations !== 'object' || Array.isArray(state.lockGenerations)))) {
         throw new CollabError('CORRUPT_STORE', 'Team state has an invalid shape; data was left untouched.');
@@ -212,7 +265,12 @@ export class TeamStore {
       const validGenerationMap = map => map && typeof map === 'object' && !Array.isArray(map) && Object.values(map).every(value => Number.isSafeInteger(value) && value >= 0);
       const validCursorMap = map => map && typeof map === 'object' && !Array.isArray(map) && Object.values(map).every(value => Number.isSafeInteger(value) && value >= 0);
       const validTaskCursors = map => map && typeof map === 'object' && !Array.isArray(map) && Object.values(map).every(validCursorMap);
-      const validDelivery = state.delivery === undefined || (state.delivery && typeof state.delivery === 'object' && !Array.isArray(state.delivery) && (state.delivery.messageCursors === undefined || validCursorMap(state.delivery.messageCursors)) && (state.delivery.taskCursors === undefined || validTaskCursors(state.delivery.taskCursors)) && (state.delivery.classifierCursors === undefined || validCursorMap(state.delivery.classifierCursors)));
+      const validDelivery = state.delivery === undefined || (state.delivery && typeof state.delivery === 'object' && !Array.isArray(state.delivery)
+        && (state.delivery.messageCursors === undefined || validCursorMap(state.delivery.messageCursors))
+        && (state.delivery.signalCursors === undefined || (validCursorMap(state.delivery.signalCursors)
+          && Object.values(state.delivery.signalCursors).every(sequence => sequence <= state.revision)))
+        && (state.delivery.taskCursors === undefined || validTaskCursors(state.delivery.taskCursors))
+        && (state.delivery.classifierCursors === undefined || validCursorMap(state.delivery.classifierCursors)));
       if (!state.threads.every(thread => thread && typeof thread === 'object' && !Array.isArray(thread))) {
         throw new CollabError('CORRUPT_STORE', 'Team state contains malformed records; data was left untouched.');
       }
@@ -227,7 +285,14 @@ export class TeamStore {
         || !state.events.every(event => event && typeof event.operationId === 'string' && typeof event.actor === 'string') || !validPolicies || !validArchitecture || !validGenerationMap(state.lockGenerations || {}) || !validDelivery) {
         throw new CollabError('CORRUPT_STORE', 'Team state contains malformed records; data was left untouched.');
       }
-      this.onPolicies?.(state);
+      // Check the actual read too: an external in-place writer could grow a
+      // file after stat. The view shares this buffer, not a second large copy.
+      this.#validatedBytes = bytes && bytes.length <= MAX_VIEW_BYTES ? bytes : undefined;
+      this.#view = readOnly && this.#validatedBytes ? { bytes: this.#validatedBytes, state: freezeView(state) } : undefined;
+      if (readOnly && bytes.length > MAX_VIEW_BYTES && this.#largeReaders > 1) {
+        this.#largeView = { bytes, state: freezeView(state) };
+      }
+      this.#publishPolicies(state);
       return state;
     } catch (error) {
       if (error instanceof CollabError) throw error;
@@ -236,6 +301,7 @@ export class TeamStore {
       throw error;
     } finally {
       if (handle) await handle.close().catch(() => {});
+      if (readOnly && --this.#largeReaders === 0) this.#largeView = undefined;
     }
   }
 
@@ -252,6 +318,7 @@ export class TeamStore {
       // Recheck after the slow write/sync, as close to publication as possible.
       if (owner) await this.#checkOwner(owner);
       await rename(temp, destination);
+      if (destination === this.statePath) this.#view = undefined;
     } catch (error) {
       await rm(temp, { force: true }).catch(() => {});
       throw error;
@@ -270,9 +337,9 @@ export class TeamStore {
     }
   }
 
-  async #acquire() {
+  async #acquire(started) {
     await mkdir(this.dir, { recursive: true });
-    const started = Date.now();
+    let retriedDelete = false;
     const owner = { pid: process.pid, epoch: randomUUID(), startedAt: new Date().toISOString() };
     while (true) {
       try {
@@ -285,8 +352,16 @@ export class TeamStore {
           throw error;
         }
       } catch (error) {
+        // On Windows mkdir can report EPERM while a peer's just-removed
+        // directory is still delete-pending. Retry only that mkdir once.
+        if (process.platform === 'win32' && !retriedDelete && error?.code === 'EPERM'
+            && error.syscall === 'mkdir' && error.path === this.lockPath && performance.now() - started < LOCK_WAIT_MS) {
+          retriedDelete = true;
+          await sleep(5);
+          continue;
+        }
         if (error?.code !== 'EEXIST') throw error;
-        if (Date.now() - started >= LOCK_WAIT_MS) {
+        if (performance.now() - started >= LOCK_WAIT_MS) {
           let lockOwner;
           try {
             const candidate = JSON.parse(await readFile(path.join(this.lockPath, 'owner.json'), 'utf8'));
@@ -308,8 +383,32 @@ export class TeamStore {
     }
   }
 
+  // One local contender per store. Hand off immediately instead of making
+  // every tool, presence event and cursor commit poll the same directory.
+  // The filesystem lock remains authoritative, even between queued writers.
+  #writers = new Set();
+
   async #withLock(run) {
-    const owner = await this.#acquire();
+    const started = performance.now();
+    const turn = Promise.withResolvers();
+    this.#writers.add(turn);
+    if (this.#writers.size > 1) {
+      const timeout = setTimeout(() => {
+        this.#writers.delete(turn);
+        turn.reject(new CollabError('STORE_BUSY', 'Local team writes are still pending. Re-read team state before retrying.'));
+      }, LOCK_WAIT_MS);
+      try { await turn.promise; } finally { clearTimeout(timeout); }
+    }
+    try {
+      return await this.#runLocked(run, started);
+    } finally {
+      this.#writers.delete(turn);
+      this.#writers.values().next().value?.resolve();
+    }
+  }
+
+  async #runLocked(run, started) {
+    const owner = await this.#acquire(started);
     let succeeded = false;
     try {
       const result = await run(owner);
@@ -415,14 +514,17 @@ export class TeamStore {
     });
   }
 
-  async updateSnapshot(mutate) {
+  async updateSnapshot(mutate, draftKey) {
     return this.#withLock(async owner => {
-      const state = await this.read();
-      const next = structuredClone(state);
-      const result = await mutate(next);
+      // Only these narrow internal updates opt in. Full edits, migrations and
+      // all cache misses still get a new parse. Never cache a working copy.
+      const state = draftKey === 'members' || draftKey === 'delivery'
+        ? await this.#read(false, false, this.statePath, false, { draftKey })
+        : await this.read();
+      const result = await mutate(state);
       if (!result?.changed) return { state, value: result?.value, changed: false };
-      await this.#writeAtomic(this.statePath, serializeState(next), owner);
-      return { state: next, value: result.value, changed: true };
+      await this.#writeAtomic(this.statePath, serializeState(state), owner);
+      return { state, value: result.value, changed: true };
     });
   }
 
@@ -439,19 +541,18 @@ export class TeamStore {
           return { state, event: prior, duplicate: true };
         }
       }
-      const next = structuredClone(state);
-      const value = await mutate(next);
-      next.revision += 1;
+      const value = await mutate(state);
+      state.revision += 1;
       const event = {
-        eventId: randomUUID(), revision: next.revision,
+        eventId: randomUUID(), revision: state.revision,
         operationId: operationId || randomUUID(), type, actor,
         time: new Date().toISOString(), data, result: value
       };
-      next.events.push(event);
-      if (next.events.length > MAX_EVENTS) next.events.splice(0, next.events.length - MAX_EVENTS);
-      await this.#writeAtomic(this.statePath, serializeState(next), owner);
-      this.onPolicies?.(next);
-      return { state: next, event, value, duplicate: false };
+      state.events.push(event);
+      if (state.events.length > MAX_EVENTS) state.events.splice(0, state.events.length - MAX_EVENTS);
+      await this.#writeAtomic(this.statePath, serializeState(state), owner);
+      this.#publishPolicies(state);
+      return { state, event, value, duplicate: false };
     });
   }
 }

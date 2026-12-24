@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createCollaboration } from '../collaboration.js';
-import { teamRoute } from '../web.js';
+import { createPanelChanges, teamRoute } from '../web.js';
 import { apply } from '../index.js';
 import { selected } from './fixtures/roundtrip.js';
 
@@ -17,9 +17,12 @@ async function request(route, body, overrides = {}) {
   return { status: response.status, ...await response.json() };
 }
 
-async function fixture(t) {
+async function fixture(t, beforeRemove) {
   const dir = await mkdtemp(path.resolve(import.meta.dirname, '../.tmp-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  t.after(async () => {
+    try { await beforeRemove?.(); }
+    finally { await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
+  });
   const config = { teamDir: dir, teamId: 'demo', instanceId: 'lead' };
   const a = createCollaboration(selected(config,'shared','older'));
   const b = createCollaboration(selected({ ...config, instanceId: 'peer' },'shared','remote-only'));
@@ -36,6 +39,125 @@ async function fixture(t) {
   const peer = (tool, args) => b.perform(tool, args, { agent });
   return { a,b,agent,memberId,config,route,opts,send,edit,panel,peer };
 }
+
+test('change hints notice presence and manual read markers but ignore dispatcher acknowledgements',async t=>{
+  const {a,b,peer,agent}=await fixture(t);
+  const changes=createPanelChanges();t.after(()=>changes.dispose());
+  const observe=async()=>{const state=await a.store.read({readOnly:true});changes.observe(state);return state.revision;};
+  const {result:thread}=await peer('team_talk',{action:'start',topic:'unread',message:'hello',toAgentId:'lead:shared',operationId:'post'});
+  const revision=await observe();
+  const signal=new AbortController().signal;
+  const tokens=()=>Promise.all(['team_find','team_task','team_talk','team_workspace'].map(tool=>changes.wait(tool,undefined,signal)));
+  const before=await tokens();
+  await b.store.updateSnapshot(s=>{s.delivery.messageCursors['peer:shared']=revision;return {changed:true};});
+  assert.equal(await observe(),revision);assert.deepEqual(await tokens(),before);
+  const members=changes.wait('team_find',before[0],signal);
+  const threads=changes.wait('team_talk',before[2],signal);
+  await b.markOffline(agent.id);
+  assert.equal(await observe(),revision);assert.equal(await members,before[0]+1);
+  assert.deepEqual(await tokens(),[before[0]+1,...before.slice(1)]);
+  await a.perform('team_talk',{action:'mark_read',threadId:thread.id,messageId:thread.messages[0].id},{agent});
+  assert.equal(await observe(),revision);assert.equal(await threads,before[2]+1);
+  assert.deepEqual(await tokens(),[before[0]+1,before[1],before[2]+1,before[3]]);
+  await peer('team_task',{action:'create',title:'task',operationId:'new-task'});
+  assert.equal(await observe(),revision+1);
+  // A commit between the previous response and subscription cannot get lost.
+  assert.equal(await changes.wait('team_task',before[1],signal),before[1]+1);
+  assert.deepEqual(await tokens(),[before[0]+1,before[1]+1,before[2]+1,before[3]]);
+  await peer('team_talk',{action:'reply',threadId:thread.id,message:'second',operationId:'reply'});
+  await peer('team_workspace',{action:'acquire',resource:'src',operationId:'lock'});
+  assert.equal(await observe(),revision+3);
+  assert.deepEqual(await tokens(),[before[0]+1,before[1]+1,before[2]+2,before[3]+1]);
+});
+
+test('change hints fall back to all lists on incomplete history, policy edits and rollbacks',async t=>{
+  const changes=createPanelChanges();t.after(()=>changes.dispose());
+  const signal=new AbortController().signal;
+  const tokens=()=>Promise.all(['team_find','team_task','team_talk','team_workspace'].map(k=>changes.wait(k,undefined,signal)));
+  const state={members:{},threads:[],revision:0,events:[]};
+  const event=(revision,type='task.update')=>({revision,type,eventId:String(revision)});
+  async function all(revision,events){
+    const before=await tokens();changes.observe({...state,revision,events});
+    assert.deepEqual(await tokens(),before.map(x=>x+1));
+  }
+  await all(2,[event(1),event(2)]);
+  await all(4,[event(3),event(4)]); // previous anchor dropped
+  await all(6,[event(4),event(4),event(6)]); // gap
+  await all(7,[event(6),event(7,'owner.member')]);
+  await all(8,[event(7),event(8,'future.action')]);
+  await all(1,[event(1)]);
+  await all(1,[{...event(1),eventId:'replacement'}]);
+});
+
+test('owner panel only marks explicit incoming messages and rechecks access after a read',async t=>{
+  const {a,agent,panel,peer}=await fixture(t);
+  const {result}=await peer('team_talk',{action:'start',topic:'Check',message:'first',toAgentId:'lead:shared',operationId:'m1'});
+  const threadId=result.id;
+  const open=()=>panel('team_talk',{action:'read',threadId,limit:1});
+  const mark=messageId=>panel('team_talk',{action:'mark_read',threadId,messageId,operationId:'advance'});
+  const page=(await open()).value;
+  assert.equal(page.canMarkRead,true);assert.equal(page.messages[0].unread,true);
+  const {result:second}=await peer('team_talk',{action:'reply',threadId,message:'second',toAgentId:'lead:shared',operationId:'m2'});
+  assert.equal((await open()).value.unreadCount,2);
+  assert.equal((await mark(page.messages[0].id)).value.unreadCount,1);
+  assert.equal((await mark(page.messages[0].id)).value.changed,false);
+  const tool=await a.perform('team_talk',{action:'read',threadId},{agent});
+  assert.equal('canMarkRead' in tool,false);
+  for(const [n,access] of ['review','read'].entries()){
+    await a.editMember({operationId:`restrict-${n}`,memberId:'lead:shared',expectedRevision:n,role:null,access});
+    assert.equal((await open()).value.canMarkRead,false);
+    assert.equal((await mark(second.id)).code,'READ_ONLY');
+    assert.equal((await open()).value.unreadCount,1);
+  }
+});
+
+test('bounded waits free capacity on abort and degrade to snapshots; clock-only changes still refresh',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const changes=createPanelChanges();t.after(()=>changes.dispose());
+  const stop=new AbortController();const signal=new AbortController().signal;
+  const cancelled=changes.wait('team_task',0,stop.signal);
+  const members=changes.wait('team_find',0,signal);
+  const locks=changes.wait('team_workspace',0,signal);
+  assert.equal(await changes.wait('team_talk',0,signal),undefined);
+  stop.abort();await assert.rejects(cancelled,{code:'CANCELLED'});
+  const next=changes.wait('team_task',0,signal);
+  t.mock.timers.tick(5000);assert.equal(await locks,0);
+  changes.invalidate('team_task');assert.equal(await next,1);
+  t.mock.timers.tick(10000);assert.equal(await members,0);
+  const closing=changes.wait('team_find',0,signal);
+  changes.dispose();await assert.rejects(closing,{code:'STALE_TEAM'});
+});
+
+test('conditional panel reads reject writes and recheck the Agent, enrollment and generation',async t=>{
+  const {a,opts,agent}=await fixture(t);
+  const changes=createPanelChanges();t.after(()=>changes.dispose());
+  const route=teamRoute({...opts,changes});
+  const {value:{generation}}=await request(route,{action:'status'});
+  const body={action:'perform',generation,sessionId:agent.id,tool:'team_task',args:{action:'list'}};
+  const send=(fields,signal)=>request(route,{...body,...fields},{signal});
+  const before=await readFile(a.store.statePath);
+  assert.equal((await send({generation:'old',afterChange:0})).code,'STALE_TEAM');
+  assert.equal((await send({afterChange:0,action:'edit_member',args:{}})).code,'INVALID_INPUT');
+  assert.equal((await send({afterChange:0,args:{action:'create',operationId:'forbidden',title:'never'}})).code,'INVALID_INPUT');
+  for(const afterChange of [-1,1.5,null,'1'])assert.equal((await send({afterChange})).code,'INVALID_INPUT');
+  const {value:page}=await send({});assert.equal(page.changeToken,0);
+  const parked=async()=>{
+    const {value:{changeToken}}=await send({});
+    const entered=Promise.withResolvers();
+    const original=changes.wait;
+    changes.wait=(...args)=>{entered.resolve();return original(...args);};
+    const pending=send({afterChange:changeToken});
+    // Wait for the conditional request to enter the actual Host wait.
+    await entered.promise;changes.wait=original;
+    return {pending};
+  };
+  const first=await parked();opts.agents.get=()=>({...agent});changes.invalidate();
+  assert.equal((await first.pending).code,'NO_SESSION');
+  opts.agents.get=()=>agent;
+  assert.deepEqual(await readFile(a.store.statePath),before);
+  const second=await parked();await a.setEnrollment([]);changes.invalidate();
+  assert.equal((await second.pending).code,'NOT_ENROLLED');
+});
 
 test('panel rejects malformed, stale, nonlocal and out-of-scope requests without mutation', async t => {
   const f = await fixture(t);
@@ -54,6 +176,26 @@ test('panel rejects malformed, stale, nonlocal and out-of-scope requests without
   assert.deepEqual(await readFile(f.a.store.statePath), before);
 });
 
+test('lightweight session picker keeps Host eligibility checks but avoids opening cold logs', async t => {
+  const {opts}=await fixture(t);
+  let batches=0;
+  const services={workspaceRegistry:{archivedSessionIds:['archived']},sessionQuery:{
+    listSessions:()=>Array.from({length:100},(_,i)=>({header:{id:`cold-${i}`},persisted:true})).concat([
+      {header:{id:'archived'},persisted:true},{header:{id:'child',origin:'subagent'},persisted:true}]),
+    readTitleSnapshots:ids=>{batches++;return ids.map(sessionId=>({sessionId,status:'fulfilled',value:{title:{title:'Restored'}}}));}
+  }};
+  const route=teamRoute({...opts,ctx:{get:key=>services[key]}});
+  const {value:{generation}}=await request(route,{action:'status'});
+  const body={action:'list_sessions',generation};
+  const {value:fast}=await request(route,{...body,localTitlesOnly:true});
+  assert.equal(batches,0);
+  assert.equal(fast.sessions.filter(r=>r.id.startsWith('cold-')).length,100);
+  assert.ok(!fast.sessions.some(r=>['archived','child'].includes(r.id)));
+  const {value:full}=await request(route,body);
+  assert.equal(batches,2);
+  assert.equal(full.sessions.filter(r=>r.conversationName==='Restored').length,100);
+});
+
 test('panel task, profile, invite and discussion share Agent state and operation replay', async t => {
   const { a,agent,memberId,peer,panel } = await fixture(t);
   const args = { action:'create',title:'Inspect',ownerAgentId:memberId,operationId:'t' };
@@ -66,6 +208,41 @@ test('panel task, profile, invite and discussion share Agent state and operation
   assert.equal((await panel('team_talk',{action:'read',threadId:result.id})).value.messages[1].text,'reviewed');
   const input = {action:'set_profile',displayName:'Owner',capabilities:['ui'],operationId:'u'};
   assert.deepEqual((await panel('team_find',input)).value.self,(await a.perform('team_find',input,{agent})).self);
+});
+
+test('initial board gets the full self and public roles in one read; Agent and next pages stay compact', async t => {
+  const { a,agent,panel } = await fixture(t);
+  await panel('team_find',{action:'set_profile',introduction:'A'.repeat(120),operationId:'intro'});
+  await panel('team_find',{action:'set_architecture',template:'software',expectedRevision:0,operationId:'arch'});
+  const read=a.store.read.bind(a.store); let calls=0;
+  a.store.read=(...args)=>{calls++;return read(...args);};
+  const args={action:'list',limit:1};
+  const {value:first}=await panel('team_find',args);
+  assert.equal(calls,1);
+  assert.equal(first.self.introduction.length,120);
+  assert.equal(first.architecture.template,'software');
+  assert.equal(first.architecture.assignments,undefined);
+  const next=await panel('team_find',{...args,afterMemberId:first.nextAfterMemberId});
+  for(const compact of [next.value,await a.perform('team_find',{...args,panel:true},{agent})]){
+    assert.equal(compact.architecture,undefined);
+    assert.equal(compact.self.profileTruncated,true);
+  }
+});
+
+test('panel custom roles round-trip across instances, preserving assignments by ID until removed', async t => {
+  const {panel,peer,memberId}=await fixture(t);
+  const role={id:'custom-qa',name:'校对',goal:'核对文案',deliverables:['审阅记录','修改建议']};
+  const save=(roles,expectedRevision,operationId)=>panel('team_find',{action:'set_architecture',template:'blank',roles,expectedRevision,operationId});
+  assert.equal((await save([role],0,'new')).status,200);
+  assert.equal((await panel('team_find',{action:'assign_role',memberId,role:role.id,expectedRevision:1,operationId:'assign'})).status,200);
+  const read=async()=> (await peer('team_find',{action:'role_card'})).role;
+  assert.deepEqual(await read(),role);
+  assert.equal((await save([],1,'stale')).status,409);
+  const renamed={...role,name:'本地化校对'};
+  assert.equal((await save([renamed],2,'rename')).status,200);
+  assert.deepEqual(await read(),renamed);
+  assert.equal((await save([],3,'remove')).status,200);
+  assert.equal(await read(),null);
 });
 
 test('owner edits personal duties without changing template, profile, or another same-ID session', async t => {
@@ -163,19 +340,81 @@ test('owner labels use native live and offline titles locally, not raw logs, pat
   assert.equal((await panel('team_find',{action:'profile',memberId:'lead:older'})).value.member.localProject,'本机项目');
 });
 
+test('public or already-local panel titles skip cold logs without hiding other titles or admitting sessions', async t => {
+  const { a, agent, opts, send, panel } = await fixture(t);
+  agent.session = { id: agent.id };
+  await a.touch('older');
+  const requests = [];
+  const services = {
+    sessionTitle: { get: () => ({ title: 'live title' }) },
+    sessionQuery: { readTitleSnapshots: ids => { requests.push(ids); return []; } }
+  };
+  opts.ctx.get = k => services[k];
+  const read = (tool, args) => send({ action: 'perform', sessionId: 'shared', knownTitleIds: ['shared', 'older', 'injected'], tool, args });
+  const list = (await read('team_find', { action: 'list' })).value;
+  assert.equal(list.self.localConversation, 'live title');
+  assert.ok(!list.members.some(row => row.agentId === 'injected'));
+  await panel('team_task', { action: 'create', title: 'assigned', ownerAgentId: 'lead:older', operationId: 'assign' });
+  const page = (await read('team_task', { action: 'list' })).value;
+  assert.equal(page.labels[0].memberId, 'lead:older');
+  assert.deepEqual(requests, []);
+  await panel('team_find', { action: 'list' });
+  assert.deepEqual(requests, [['older']]);
+  await a.touch('older', { conversationName: 'public' });
+  await panel('team_find', { action: 'list' });
+  await panel('team_task', { action: 'list' });
+  assert.deepEqual(requests, [['older']]);
+});
+
 test('owner task, discussion and lock pages resolve off-page member labels without extra tool fields', async t => {
   const { a,agent,panel,peer,memberId,edit }=await fixture(t);
   await edit({access:'collaborate',projectName:'协作项目',conversationName:'外部评审'});
-  await panel('team_task',{action:'create',operationId:'task',title:'Review',ownerAgentId:memberId});
+  const {value:{task}}=await panel('team_task',{action:'create',operationId:'task',title:'Review',ownerAgentId:memberId});
   const thread=await peer('team_talk',{action:'start',topic:'Hello',message:'hello',operationId:'talk'});
   await peer('team_workspace',{action:'acquire',resource:'src',operationId:'lock'});
-  for(const [tool,args] of [['team_task',{action:'list'}],['team_talk',{action:'read',threadId:thread.result.id}],['team_workspace',{action:'list'}]]){
+  const read=a.store.read.bind(a.store); let calls=0;
+  a.store.read=(...args)=>{calls++;return read(...args);};
+  for(const [tool,args] of [['team_task',{action:'list'}],['team_task',{action:'get',taskId:task.id}],['team_talk',{action:'read',threadId:thread.result.id}],['team_workspace',{action:'list'}]]){
+    calls=0;
     const {value}=await panel(tool,args);
+    assert.equal(calls,1,`${tool}.${args.action} must use one snapshot`);
     assert.equal(value.labels.length,1);
     assert.equal(value.labels[0].memberId,memberId);
     assert.equal(value.labels[0].conversationName,'外部评审');
     assert.equal((await a.perform(tool,args,{agent})).labels,undefined);
   }
+});
+
+test('panel ranks unfinished tasks before paging and keeps its place when the last task is completed',async t=>{
+  const {a,panel,agent}=await fixture(t);
+  const create=async title=>(await panel('team_task',{action:'create',operationId:title,title})).value.task;
+  const first=await create('older'),second=await create('next'),done=await create('recent');
+  const complete=task=>panel('team_task',{action:'complete',operationId:'done-'+task.id,taskId:task.id,expectedRevision:1});
+  assert.equal((await complete(done)).ok,true);
+  const args={action:'list',limit:1};
+  const {value:page}=await panel('team_task',args);
+  assert.equal(page.tasks[0].id,second.id);
+  assert.equal((await a.perform('team_task',args,{agent})).tasks[0].id,done.id);
+  assert.equal((await complete(second)).ok,true);
+  const {value:more}=await panel('team_task',{...args,afterTaskId:page.nextAfterTaskId,afterPriority:page.nextPriority});
+  assert.equal(more.tasks[0].id,first.id);
+});
+
+test('panel surfaces older requests across pages even if the previous anchor was answered',async t=>{
+  const {a,agent,panel,peer}=await fixture(t);
+  const request=async topic=>(await peer('team_talk',{action:'start',topic,message:topic,operationId:topic,
+    toAgentId:'lead:shared',signal:{requestId:topic,status:'requested'}})).result;
+  const older=await request('older'),next=await request('next');
+  const ordinary=await peer('team_talk',{action:'start',topic:'new',operationId:'new'});
+  const args={action:'threads',limit:1};
+  const {value:page}=await panel('team_talk',args);
+  assert.equal(page.threads[0].id,next.id);
+  assert.equal((await a.perform('team_talk',args,{agent})).threads[0].id,ordinary.result.id);
+  const reply=await panel('team_talk',{action:'reply',threadId:next.id,signal:{requestId:'next',status:'completed'},operationId:'answer'});
+  assert.equal(reply.ok,true);
+  const {value:more}=await panel('team_talk',{...args,afterThreadId:page.nextAfterThreadId,afterPriority:page.nextPriority});
+  assert.equal(more.threads[0].id,older.id);
+  assert.equal(more.threads[0].confirmation.needsReply,1);
 });
 
 test('review allows replies only; strict read also blocks replies, read markers, workspace and retries', async t => {
@@ -218,6 +457,28 @@ test('invalid or conflicting policy changes do not grant permission and damaged 
   await writeFile(a.store.statePath,bytes);
   await assert.rejects(a.store.read(),{code:'CORRUPT_STORE'});
   assert.equal(await readFile(a.store.statePath,'utf8'),bytes);
+});
+
+test('uncommitted policy changes never reach the guard, including failed writes of older snapshots', async t => {
+  const {a,edit,memberId}=await fixture(t);
+  assert.equal((await edit({access:'read'})).ok,true);
+  const state=await a.store.read();
+  const legacy=JSON.stringify(state,null,2);
+  await writeFile(a.store.statePath,legacy);
+  let observed;
+  a.store.onPolicies=published=>{observed=published;};
+  await assert.rejects(a.store.update({actor:'owner/lead',type:'owner.member'},draft=>{
+    draft.policies[memberId].access='collaborate';
+    assert.equal(observed.policies[memberId].access,'read');
+    // Trigger serialization failure after the mutation has returned.
+    draft.invalid=1n;
+  }),TypeError);
+  assert.equal(observed.policies[memberId].access,'read');
+  assert.equal(observed.revision,state.revision);
+  assert.equal(await readFile(a.store.statePath,'utf8'),legacy);
+  assert.equal((await edit({access:'review',expectedRevision:1,operationId:'commit'})).ok,true);
+  assert.equal(observed.policies[memberId].access,'review');
+  assert.equal(observed.revision,state.revision+1);
 });
 
 test('Host guard refreshes external permissions before tools and unregisters together with route', async t => {
@@ -283,24 +544,68 @@ test('owner session enrollment lists candidates and persists an explicit allowli
   assert.deepEqual(collab.enrolledSessionIds, ['shared']);
 });
 
+test('owner listener validates the local catalog and recipient without invoking a model or sharing settings',async t=>{
+  const {opts,config,a}=await fixture(t);
+  let current={...selected(config,'shared','older'),dispatcherWakeOn:['direct','triage'],keep:true},writes=0,calls=0;
+  const llm={listProviders:()=>[{id:'local',name:'Local',token:'secret'}],
+    listModels:async id=>{assert.equal(id,'local');return [{id:'tiny',name:'Tiny',endpoint:'private'}];},stream(){calls++;}};
+  const ctx={fiber:{entry:{}},get:key=>key==='llm'?llm:key==='configEditor'?{async edit(_,fn){current=fn(current);writes++;}}:undefined};
+  const mount=async()=>{
+    const route=teamRoute({...opts,config:current,ctx});
+    const {value}=await request(route,{action:'status'});
+    return {value,send:body=>request(route,{generation:value.generation,...body})};
+  };
+  const first=await mount();
+  assert.equal(first.value.triage,null);assert.equal(first.value.triageAllowed,true);
+  assert.deepEqual((await first.send({action:'list_sessions'})).value.providers,[{id:'local',name:'Local'}]);
+  assert.deepEqual((await first.send({action:'list_models',provider:'local'})).value.models,[{id:'tiny',name:'Tiny'}]);
+  const triage={sessionId:'shared',provider:'local',model:'tiny'};
+  const change={action:'set_sessions',sessionIds:['shared','older'],triage};
+  for(const bad of [{sessionId:'peer:shared'},{model:'other'},{provider:'missing'}])assert.equal((await first.send({...change,triage:{...triage,...bad}})).ok,false);
+  assert.equal(writes,0);
+  assert.equal((await first.send(change)).ok,true);
+  assert.equal(current.keep,true);assert.deepEqual(current.dispatcherWakeOn,['direct','triage']);
+  assert.ok(!(await readFile(a.store.statePath,'utf8')).includes('tiny'));
+  const next=await mount();assert.deepEqual(next.value.triage,triage);
+  assert.equal((await next.send({...change,triage:null})).ok,true);
+  assert.equal((await mount()).value.triage,null);
+  assert.equal((await (await mount()).send(change)).ok,true);
+  assert.equal((await (await mount()).send({action:'set_sessions',sessionIds:['older']})).ok,true);
+  assert.equal(current.dispatcherMainAgentId,'');assert.equal(current.dispatcherModel,'');assert.equal(calls,0);
+});
+
+test('listener settings respect existing wake policies and concurrent changes',async t=>{
+  const {opts,config}=await fixture(t);
+  const base={...selected(config,'shared','older'),dispatcherWakeOn:['direct']};
+  let current=base;
+  const ctx={fiber:{entry:{}},get:key=>key==='configEditor'?{async edit(_,fn){current=fn(current);}}:undefined};
+  const route=teamRoute({...opts,ctx,config:base});
+  const {value}=await request(route,{action:'status'});
+  assert.equal(value.triageAllowed,false);
+  const change={action:'set_sessions',generation:value.generation,sessionIds:['shared'],triage:{sessionId:'shared',provider:'test',model:'test'}};
+  assert.equal((await request(route,change)).code,'INVALID_INPUT');
+  current={...base,dispatcherModel:'other'};
+  assert.equal((await request(route,{...change,triage:null})).code,'SETUP_BUSY');
+  assert.equal(current.dispatcherModel,'other');
+});
+
 test('Host remount honors only this team selection and never auto-adds existing or newly opened sessions', async t => {
-  const { config, a, peer } = await fixture(t);
+  let route, close, current;
+  const { config, a, peer } = await fixture(t,()=>close?.());
   const live = ['shared','unrelated'].map(id=>({id,session:{header:{id}}}));
   const agents = {list:()=>live,get:id=>live.find(agent=>agent.id===id)};
   const tools = new Map(), hooks = new Map();
-  let route, close, current;
   const ctx = {
     fiber:{entry:{}},
     get(name){
       if(name==='agents')return agents;
       if(name==='connection')return {fetch:{register(r){route=r;return ()=>{};}}};
-      if(name==='configEditor')return {async edit(_,change){mount(change(current));}};
+      if(name==='configEditor')return {async edit(_,change){await mount(change(current));}};
     },
     tools:{register(tool){tools.set(tool.name,tool);return ()=>tools.delete(tool.name);}},
     on(name,fn){hooks.set(name,fn);return ()=>hooks.delete(name);}
   };
-  function mount(options){close?.();current=options;close=apply(ctx,current);}
-  t.after(()=>close?.());
+  async function mount(options){await close?.();current=options;close=apply(ctx,current);}
   const status=async()=> (await request(route,{action:'status'})).value;
   const list=agent=>tools.get('team_find').execute({action:'list'},{agent});
   const state=await a.store.read();
@@ -308,7 +613,7 @@ test('Host remount honors only this team selection and never auto-adds existing 
   await writeFile(a.store.statePath,JSON.stringify(state));
   for(const options of [config,{...config,enrolledSessionIds:['shared']},
       {...selected(config,'shared'),enrollmentScope:{...config,teamId:'other'}}]){
-    mount(options);
+    await mount(options);
     assert.deepEqual((await status()).enrolledSessionIds,[]);
     assert.equal((await list(live[0])).error.code,'NOT_ENROLLED');
     await hooks.get('agent/created')({agent:live[1]});
@@ -319,7 +624,7 @@ test('Host remount honors only this team selection and never auto-adds existing 
   assert.equal(save.ok,true);
   assert.notEqual((await status()).generation,before.generation);
   assert.equal((await list(live[0])).self.memberId,'lead:shared');
-  mount(structuredClone(current));
+  await mount(structuredClone(current));
   assert.deepEqual((await status()).enrolledSessionIds,['shared']);
   const extra={id:'new',session:{header:{id:'new'}}};
   live.push(extra);

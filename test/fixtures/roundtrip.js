@@ -2,6 +2,20 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { apply } from '../../index.js';
+import os from 'node:os';
+import { mock } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+
+// All Host test files (and the standalone reviewer) import this fixture.
+// Startup backfills discovery, so isolate the OS lookup in this test process.
+const prefix = path.join(os.tmpdir(), 'dsh-collab-test-home-');
+const home = mkdtempSync(prefix);
+mock.method(os, 'homedir', () => home);
+process.once('exit', () => {
+  assert.equal(path.dirname(home), path.dirname(prefix));
+  assert.ok(home.startsWith(prefix) && home.length === prefix.length + 6);
+  rmSync(home, { recursive: true, force: true });
+});
 
 export function selected(config, ...ids) {
   const { teamDir, teamId = 'default', instanceId } = config;

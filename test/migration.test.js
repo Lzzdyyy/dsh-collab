@@ -206,12 +206,14 @@ test('move waits for a pending writer, includes its commit and fences subsequent
   const {a,dest}=await fixture(t);
   await a.run('create');
   const old=a.store();
+  await old.read({existingOnly:true,readOnly:true});
   const locked=Promise.withResolvers(), release=Promise.withResolvers();
   const writer=old.updateSnapshot(async state=>{locked.resolve();await release.promise;state.teamName='just committed';return {changed:true};});
   await locked.promise;
   const migration=a.run('migrate',{teamDir:dest});
   release.resolve();await Promise.all([writer,migration]);
   assert.equal((await a.store().read()).teamName,'just committed');
+  await assert.rejects(old.read({existingOnly:true,readOnly:true}),{code:'TEAM_MOVED'});
   await assert.rejects(old.updateSnapshot(()=>assert.fail('retired team must not run mutations')),{code:'TEAM_MOVED'});
 });
 

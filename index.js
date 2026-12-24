@@ -1,6 +1,6 @@
 import { createCollaboration } from './collaboration.js';
-import { createInboxDispatcher } from './dispatcher.js';
-import { teamRoute } from './web.js';
+import { createInboxDispatcher, wakeKinds } from './dispatcher.js';
+import { createPanelChanges, teamRoute } from './web.js';
 import { rememberLocalTeam } from './setup.js';
 import { stat } from 'node:fs/promises';
 
@@ -174,7 +174,7 @@ function installGuard(ctx, collab, disposers) {
       const info = await stat(store.statePath);
       const key = `${info.ino}:${info.size}:${info.mtimeMs}`;
       if (stamp !== key) {
-        await store.read({ existingOnly: true });
+        await store.read({ existingOnly: true, readOnly: true });
         paused = false;
         stamp = key;
       }
@@ -229,9 +229,12 @@ export function apply(ctx, config = {}) {
   // before local discovery was indexed. Never enroll sessions or block startup.
   if (collab.configured) void rememberLocalTeam(config.teamDir, { teamId: config.teamId === undefined ? 'default' : config.teamId });
   const disposers = [];
+  const changes = connection?.fetch?.register && agents && collab.configured && wakeKinds(config)
+    ? createPanelChanges() : undefined;
   let dispatcher, stopped = false, ready = false, starting;
   let retired = false;
   const backgroundError = error => {
+    if (['TEAM_MOVED','MIGRATION_PENDING'].includes(error.code)) changes?.invalidate();
     if (error.code === 'TEAM_MOVED') {
       if (retired) return;
       retired = true;
@@ -273,7 +276,7 @@ export function apply(ctx, config = {}) {
   if (configured) {
     installGuard(ctx, collab, disposers);
     const onCreated = ctx.on('agent/created', async ({ agent }) => {
-      if (!collab.isEnrolled(agent.id)) return;
+      if (!collab.canReceive(agent.id)) return;
       try { await initialize(); await collab.touch(agent.id); dispatcher?.signal(); } catch (error) { report(ctx, error); }
     });
     const onDisposed = ctx.on('agent/disposed', ({ agent }) => {
@@ -303,20 +306,25 @@ export function apply(ctx, config = {}) {
   if (configured && agents) {
     timer = setInterval(() => { void heartbeat(); }, 25_000);
     timer.unref?.();
-    dispatcher = createInboxDispatcher({ store: collab.store, identity: collab.identity, agents, llm, config, isEnrolled: collab.isEnrolled, report: backgroundError });
+    dispatcher = createInboxDispatcher({ store: collab.store, identity: collab.identity, agents, llm, config,
+      isEnrolled: collab.canReceive, report: backgroundError, onStateChange: changes?.observe });
     disposers.push(() => dispatcher.stop());
     void heartbeat();
   }
 
   if (connection?.fetch?.register) {
-    disposers.push(connection.fetch.register(teamRoute({ ctx, agents, config, collab, fromEnv, initialize })));
+    disposers.push(connection.fetch.register(teamRoute({ ctx, agents, config, collab, fromEnv, initialize, changes })));
   }
   return () => {
     stopped = true;
+    changes?.dispose();
     collab.dispose();
     if (timer) clearInterval(timer);
     for (const dispose of disposers.reverse()) {
       try { dispose()?.catch?.(error => report(ctx, error)); } catch (error) { report(ctx, error); }
     }
+    // Let an awaiting owner drain the initial enrollment transaction before it
+    // unloads the store. The startup heartbeat already reports any rejection.
+    return starting?.catch(() => {});
   };
 }

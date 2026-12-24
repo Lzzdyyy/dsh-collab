@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { checkAccess, CollabError, LIST_LENGTHS, MAX_LIST_ITEMS, TeamStore } from './store.js';
+import { accessOf, checkAccess, CollabError, LIST_LENGTHS, MAX_LIST_ITEMS, TeamStore } from './store.js';
 import { cleanSignal, signalTarget } from './signals.js';
 
 const text = (value, field, max = 3000, required = false) => {
@@ -84,7 +85,15 @@ function talkRequest(actor, operationId, args) {
 }
 
 const threadStatus = thread => thread.status ?? (thread.closedAt === undefined ? 'open' : 'closed');
-const sortedRecent = rows => [...rows].sort((a, b) => (Number.isSafeInteger(b.sequence) ? b.sequence : 0) - (Number.isSafeInteger(a.sequence) ? a.sequence : 0) || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+function sortedRecent(rows, priority, cursor, afterPriority) {
+  // Keep the anchor in its original group if it was just completed/replied to.
+  // Otherwise moving it to the end could silently skip the remaining work.
+  const rank = row => row.id === cursor && [0, 1, 2].includes(afterPriority) ? afterPriority : priority(row);
+  return [...rows].sort((a, b) => (priority && rank(a) - rank(b))
+    || (b.sequence ?? 0) - (a.sequence ?? 0) || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+}
+const taskPriority = task => Number(task.status === 'completed' || task.status === 'cancelled');
+const threadPriority = thread => thread.confirmation?.needsReply ? 0 : thread.confirmation?.awaitingReply ? 1 : 2;
 const PAGE_BUDGET = 8192;
 const PREVIEW_LENGTH = 320;
 const DISPLAY_MENTIONS = 32;
@@ -124,9 +133,9 @@ export function pendingOnDependencies(tasks) {
     && unmetDependencies(task, byId ??= taskIndex(tasks)).length > 0;
 }
 
-function taskPage(state, args, caller) {
-  const ordered = sortedRecent(state.tasks);
+function taskPage(state, args, caller, panel) {
   const cursor = args.afterTaskId;
+  const ordered = sortedRecent(state.tasks, panel && taskPriority, cursor, args.afterPriority);
   const start = cursor === undefined ? 0 : ordered.findIndex(task => task.id === cursor) + 1;
   if (cursor !== undefined && !start) throw new CollabError('INVALID_CURSOR', 'afterTaskId is not present in the current task list.');
   const waiting = pendingOnDependencies(ordered);
@@ -144,7 +153,8 @@ function taskPage(state, args, caller) {
     const { id, revision, title, ownerAgentId, ownerInstanceId, blockedBy, writeScopes, updatedAt, createdBy } = task;
     return { id, revision, title, status: taskStatus(task), deliveryMode: task.deliveryMode ?? 'append', ownerAgentId, ownerInstanceId, blockedBy, writeScopes, updatedAt, createdBy };
   });
-  return { tasks, total, revision: state.revision, nextAfterTaskId: tasks.at(-1)?.id ?? null, truncated: tasks.length < remaining.length };
+  return { tasks, total, revision: state.revision, nextAfterTaskId: tasks.at(-1)?.id ?? null, truncated: tasks.length < remaining.length,
+    ...(panel && tasks.length ? { nextPriority: taskPriority(tasks.at(-1)) } : {}) };
 }
 
 function preview(body, limit) {
@@ -175,6 +185,27 @@ function readingState(thread, actor) {
   const unread = message => incoming(message) && (!through || compareMessages(message, through) > 0);
   const count = () => thread.messages.reduce((n, message) => n + Number(unread(message)), 0);
   return { participating, included, incoming, through, unread, count };
+}
+
+// A read marker or a subsequent text reply must not hide an unanswered request.
+// Derive the counters on demand, without a second persisted signal registry.
+function confirmationSummary(thread, actor) {
+  const pending = new Map();
+  let lastOwnStatus;
+  for (const message of thread.messages) {
+    const signal = message.signal;
+    if (!signal) continue;
+    if (message.senderId === actor || message.to === actor) lastOwnStatus = signal.status;
+    if (signal.status === 'requested') pending.set(signal.requestId, message);
+    else pending.delete(signal.requestId);
+  }
+  let needsReply = 0, awaitingReply = 0;
+  if (threadStatus(thread) === 'open') for (const request of pending.values()) {
+    if (request.to === actor) needsReply++;
+    if (request.senderId === actor) awaitingReply++;
+  }
+  const status = lastOwnStatus ?? thread.messages.at(-1)?.signal?.status;
+  return needsReply || awaitingReply || status ? { confirmation: { needsReply, awaitingReply, ...(status ? { status } : {}) } } : {};
 }
 
 function advanceReading(state, actor, threadId, messageId) {
@@ -591,6 +622,8 @@ export function createCollaboration(config = {}, services = {}) {
   let enrolledSessionIds = new Set(validIds(config.enrolledSessionIds) ? config.enrolledSessionIds : []);
   let disposed = false;
   const isEnrolled = agentId => !disposed && enrolledSessionIds.has(agentId);
+  // Archiving pauses activity without revoking enrollment or weakening tool guards.
+  const canReceive = id => isEnrolled(id) && !services.workspaceRegistry?.archivedSessionIds?.includes(id);
   const requireEnrollment = agentId => {
     if (!isEnrolled(agentId)) throw new CollabError('NOT_ENROLLED', 'This DSH session is not selected for the team. Open Multi-agent team and choose it first.');
   };
@@ -669,20 +702,33 @@ export function createCollaboration(config = {}, services = {}) {
     });
   }
 
+  // Share only the wait for a fresh locked draft. Once sampled, even a status
+  // change during fsync must schedule a new read of the live Agent.
+  const pendingActivity = new Map();
   async function refreshActivity(agent) {
-    if (!isEnrolled(agent.id)) return;
-    await store.updateSnapshot(state => {
-      if (!isEnrolled(agent.id)) return { changed: false };
-      const member = ownMember(state, memberKey(agent.id));
+    const { id } = agent;
+    if (!isEnrolled(id)) return;
+    const pending = pendingActivity.get(id);
+    if (pending) {
+      pending.agent = agent;
+      await pending.done;
+      return;
+    }
+    const entry = { agent };
+    pendingActivity.set(id, entry);
+    entry.done = store.updateSnapshot(state => {
+      pendingActivity.delete(id);
+      if (!isEnrolled(id)) return { changed: false };
+      const member = ownMember(state, memberKey(id));
       if (!member) return { changed: false };
-      // Re-sample under the lock: queued status events must not overwrite a
-      // newer transition or revive an Agent that has already been disposed.
-      const live = services.agents?.get ? services.agents.get(agent.id) : agent;
+      const live = canReceive(id) && (services.agents?.get ? services.agents.get(id) : entry.agent);
       const activity = live ? agentActivity(live.status) : 'offline';
       if (member.activity === activity && member.online === Boolean(live)) return { changed: false };
       Object.assign(member, { activity, online: Boolean(live), lastSeenAt: new Date().toISOString() });
       return { changed: true };
-    });
+    }, 'members');
+    try { await entry.done; }
+    finally { if (pendingActivity.get(id) === entry) pendingActivity.delete(id); }
   }
 
   // A newly opted-in member starts at the current notification frontier.
@@ -705,6 +751,7 @@ export function createCollaboration(config = {}, services = {}) {
       };
       const delivery = state.delivery ??= {};
       (delivery.messageCursors ??= {})[key] = state.revision;
+      if (delivery.signalCursors) delete delivery.signalCursors[key];
       const tasks = (delivery.taskCursors ??= {})[key] = Object.create(null);
       for (const task of state.tasks) {
         if (task.ownerInstanceId === identity.instanceId && [id, key].includes(task.ownerAgentId)) tasks[task.id] = task.revision;
@@ -718,15 +765,18 @@ export function createCollaboration(config = {}, services = {}) {
     return changed;
   }
 
-  async function touchMany(agents, selection) {
+  async function touchMany(agents, selection, disconnect = false) {
     requireStore();
     await store.updateSnapshot(state => {
+      // A retired startup can still be queued behind its replacement. Only an
+      // explicit disconnect must revoke membership after the editor unmounts us.
+      if (disposed && !disconnect) return { changed: false };
       // Sample live Agents under the write lock, not before waiting for it. An
       // empty registry is meaningful: the last local Agent may have exited.
-      const live = typeof agents === 'function' ? agents() : agents;
-      if (disposed && selection?.size !== 0) return { changed: false };
-      const normalized = Array.from(live, agent => ({ id: String(agent.id), memberId: memberKey(agent.id), activity: agentActivity(agent.status) }))
-        .filter(({ id }) => selection ? selection.has(id) : isEnrolled(id));
+      const live = selection?.size === 0 ? [] : typeof agents === 'function' ? agents() : agents;
+      const archived = new Set(services.workspaceRegistry?.archivedSessionIds);
+      const normalized = Array.from(live).filter(agent => (selection || enrolledSessionIds).has(String(agent.id)) && !archived.has(String(agent.id)))
+        .map(agent => ({ id: String(agent.id), memberId: memberKey(agent.id), activity: agentActivity(agent.status) }));
       const seen = new Set(normalized.map(item => item.memberId));
       const now = Date.now();
       const time = new Date(now).toISOString();
@@ -750,7 +800,7 @@ export function createCollaboration(config = {}, services = {}) {
         }
       }
       return { changed, value: undefined };
-    });
+    }, selection ? undefined : 'members');
   }
 
   function resolveTaskOwner(state, ownerAgentId, ownerInstanceId, callerAgentId) {
@@ -832,10 +882,15 @@ export function createCollaboration(config = {}, services = {}) {
     const agentId = exec.agent?.id;
     requireEnrollment(agentId);
     const actor = memberKey(agentId);
+    async function readBoard() {
+      const state = await store.read({ readOnly: true });
+      if (exec.panel === true) exec.onRoster?.(state.members);
+      return state;
+    }
     if (tool === 'team_find') {
       if (args.action === 'templates') return { templates: Object.keys(ARCHITECTURE_TEMPLATES), note: 'Templates are suggestions and do not grant DSH permissions.' };
       if (args.action === 'role_card' || args.action === 'profile') {
-        const state = await store.read();
+        const state = await store.read({ readOnly: true });
         const memberId = args.memberId === undefined ? actor : text(args.memberId, 'memberId', 300, true);
         const member = ownMember(state, memberId);
         if (!member) throw new CollabError('NOT_FOUND', 'Member not found.');
@@ -850,7 +905,7 @@ export function createCollaboration(config = {}, services = {}) {
         };
       }
       if (args.action === 'architecture') {
-        const state = await store.read();
+        const state = await store.read({ readOnly: true });
         const now = Date.now();
         const page = paginateMembers(state, args, now, member => ({
           memberId: member.memberId, displayName: member.displayName ?? '', ...memberRoles(state.architecture, member), online: isOnline(member, now), activity: memberActivity(member, now)
@@ -904,12 +959,17 @@ export function createCollaboration(config = {}, services = {}) {
           ...(event ? { operationId: event.operationId, duplicate } : {}) };
       }
       if (args.action !== 'list') throw new CollabError('INVALID_ACTION', 'Unsupported member action.');
-      let state = await store.read();
+      let state = await store.read({ readOnly: true });
       if (!ownMember(state, actor)) state = (await touch(agentId)).state;
       const now = Date.now();
       const project = member => memberView(state, member, now);
       const page = paginateMembers(state, args, now, project);
       const self = ownMember(state, actor);
+      // One snapshot for the board. Keep model results and subsequent pages compact.
+      if (exec.panel === true && !args.afterMemberId) return {
+        teamId: identity.teamId, revision: state.revision, ...page,
+        self: self ? memberView(state, self, now, true) : null, architecture: publicArchitecture(state.architecture)
+      };
       return { teamId: identity.teamId, revision: state.revision, ...page, self: self ? project(self) : null };
     }
 
@@ -920,11 +980,11 @@ export function createCollaboration(config = {}, services = {}) {
       }
       const caller = { ownerAgentId: agentId, ownerInstanceId: identity.instanceId };
       if (action === 'list') {
-        const state = await store.read();
-        return { teamId: identity.teamId, ...taskPage(state, args, caller) };
+        const state = await readBoard();
+        return { teamId: identity.teamId, ...taskPage(state, args, caller, exec.panel === true) };
       }
       if (action === 'get') {
-        const state = await store.read();
+        const state = await readBoard();
         const task = state.tasks.find(row => row.id === args.taskId);
         if (!task) throw new CollabError('NOT_FOUND', 'Task not found.');
         return { ...task, status: taskStatus(task), deliveryMode: task.deliveryMode ?? 'append', unmetDependencies: unmetDependencies(task, taskIndex(state.tasks)) };
@@ -1010,7 +1070,7 @@ export function createCollaboration(config = {}, services = {}) {
         throw new CollabError('INVALID_INPUT', 'Use messageId with read and threadId, without afterMessageId.');
       }
       if (action === 'inbox') {
-        const state = await store.read();
+        const state = await store.read({ readOnly: true });
         const rows = [];
         for (const thread of state.threads) {
           if (args.threadId !== undefined && thread.id !== args.threadId) continue;
@@ -1022,8 +1082,10 @@ export function createCollaboration(config = {}, services = {}) {
         return messagePage(rows, args);
       }
       if (action === 'threads') {
-        const state = await store.read();
-        const ordered = [...state.threads].sort((a, b) => (Number.isSafeInteger(b.sequence) ? b.sequence : 0) - (Number.isSafeInteger(a.sequence) ? a.sequence : 0) || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+        const state = await store.read({ readOnly: true });
+        const panel = exec.panel === true;
+        const threads = panel ? state.threads.map(thread => ({ ...thread, confirmation: confirmationSummary(thread, actor).confirmation })) : state.threads;
+        const ordered = sortedRecent(threads, panel && threadPriority, args.afterThreadId, args.afterPriority);
         const cursorIndex = args.afterThreadId ? ordered.findIndex(thread => thread.id === args.afterThreadId) : -1;
         if (args.afterThreadId && cursorIndex < 0) throw new CollabError('INVALID_CURSOR', 'afterThreadId is not present in the current thread list.');
         const limit = Math.max(1, Math.min(50, Number(args.limit) || 20));
@@ -1032,18 +1094,21 @@ export function createCollaboration(config = {}, services = {}) {
           threads: page.map(thread => ({
             id: thread.id, topic: thread.topic, kind: thread.kind, status: threadStatus(thread), createdBy: thread.createdBy,
             updatedAt: thread.updatedAt || thread.createdAt, messageCount: thread.messages.length, unreadCount: readingState(thread, actor).count(),
-            lastMessage: preview(thread.messages.at(-1)?.text ?? '', 180), lastMessageId: thread.messages.at(-1)?.id ?? null
+            lastMessage: preview(thread.messages.at(-1)?.text ?? '', 180), lastMessageId: thread.messages.at(-1)?.id ?? null,
+            ...(panel ? { confirmation: thread.confirmation } : confirmationSummary(thread, actor))
           })),
+          ...(panel && page.length ? { nextPriority: threadPriority(page.at(-1)) } : {}),
           total: ordered.length, nextAfterThreadId: page.at(-1)?.id || null, truncated: cursorIndex + 1 + page.length < ordered.length
         };
       }
       if (action === 'read') {
-        const state = await store.read();
+        const state = await readBoard();
         const thread = state.threads.find(row => row.id === args.threadId);
         if (!thread) throw new CollabError('NOT_FOUND', 'Thread not found.');
         const reading = readingState(thread, actor);
         const page = messagePage(thread.messages.map(message => ({ message, unread: reading.unread(message) })), args);
-        return { threadId: thread.id, topic: thread.topic, status: threadStatus(thread), ...page };
+        return { threadId: thread.id, topic: thread.topic, status: threadStatus(thread), ...page, ...confirmationSummary(thread, actor),
+          ...(exec.panel === true && { canMarkRead: accessOf(state, actor) === 'collaborate' }) };
       }
       const operationId = text(args.operationId, 'operationId', 120, true);
       const request = talkRequest(actor, operationId, args);
@@ -1084,7 +1149,9 @@ export function createCollaboration(config = {}, services = {}) {
         throw new CollabError('INVALID_ACTION', 'Unsupported talk action.');
       });
       const receipt = action === 'close' ? closeReceipt(result.event.result) : result.event.result;
-      return { result: receipt, revision: result.state.revision, duplicate: result.duplicate, operationId: result.event.operationId };
+      const current = result.state.threads.find(row => row.id === (request.data.threadId ?? receipt.id));
+      return { result: receipt, revision: result.state.revision, duplicate: result.duplicate, operationId: result.event.operationId,
+        ...(current && action !== 'close' ? confirmationSummary(current, actor) : {}) };
     }
 
     if (tool === 'team_workspace') {
@@ -1098,11 +1165,29 @@ export function createCollaboration(config = {}, services = {}) {
         if (args.action === 'create_session' && !agentLoop) throw new CollabError('AGENT_LOOP_UNAVAILABLE', 'The DSH agentLoop service is unavailable; no session was created.');
         const existing = await workspaceRegistry.resolveByPath(workDir);
         const workspace = existing || await workspaceRegistry.create(workDir, `DSH Collab — ${shared.teamName || identity.teamId}`);
+        // DSH 0.4 uses environments. A cwd is no longer a membership key.
+        const environment = workspace.defaultEnvironmentId;
+        const cwd = environment == null ? workspace.path : workspaceRegistry.environments?.mainDirectory?.(environment);
+        if (typeof cwd !== 'string' || !isAbsolute(cwd)) {
+          throw new CollabError('WORKSPACE_UNAVAILABLE', 'Cannot resolve the native workspace main directory. No session was created.');
+        }
+        const nativeWorkspace = { id: workspace.id, path: cwd, title: workspace.title };
         if (args.action === 'create_session') {
-          const session = await agentLoop.create(randomUUID(), {}, { cwd: workspace.path });
+          if (environment != null && typeof workspace.attachSession !== 'function') {
+            throw new CollabError('WORKSPACE_UNAVAILABLE', 'Workspace attachment unavailable. No session was created.');
+          }
+          const session = await agentLoop.create(randomUUID(), {}, { cwd });
+          // Creation is not idempotent. If attachment fails, return the new
+          // session id and warn rather than inviting a retry that creates two.
+          if (typeof workspace.attachSession === 'function') try {
+            await workspace.attachSession(session.id);
+          } catch {
+            return { logicalWorkspaceId: identity.teamId, nativeWorkspace, sessionId: session.id, createdWorkspace: !existing,
+              attachment: 'unconfirmed', note: 'Session created, but workspace attachment could not be confirmed. Check this session ID in DSH. Do not retry creation.' };
+          }
           return {
             logicalWorkspaceId: identity.teamId,
-            nativeWorkspace: { id: workspace.id, path: workspace.path, title: workspace.title },
+            nativeWorkspace,
             sessionId: session.id,
             createdWorkspace: !existing,
             note: 'Created one new local DSH session with this workspace cwd; no message was sent, no existing session was moved, and this does not change the default for future chats. Each call creates a new session; do not retry unless that is intended.'
@@ -1110,13 +1195,13 @@ export function createCollaboration(config = {}, services = {}) {
         }
         return {
           logicalWorkspaceId: identity.teamId,
-          nativeWorkspace: { id: workspace.id, path: workspace.path, title: workspace.title },
+          nativeWorkspace,
           created: !existing,
           note: 'This only creates or resolves this instance’s native Workspace; it does not move existing sessions or set a default Agent.'
         };
       }
       if (args.action === 'list' || args.action === 'status') {
-        return leasePage(await store.read(), args, actor, leaseSeconds);
+        return leasePage(await readBoard(), args, actor, leaseSeconds);
       }
       if (!['acquire', 'renew', 'release'].includes(args.action)) throw new CollabError('INVALID_ACTION', 'Unsupported workspace action.');
       const operationId = text(args.operationId, 'operationId', 120, true);
@@ -1175,11 +1260,11 @@ export function createCollaboration(config = {}, services = {}) {
       catch (error) { if (disconnect || error.code === 'ENOENT') return; throw error; }
       if (!Object.values(current.members).some(m => m.instanceId === identity.instanceId && m.enrolled === true)) return;
     }
-    await touchMany(() => services.agents?.list?.() ?? [], next);
+    await touchMany(() => services.agents?.list?.() ?? [], next, disconnect);
     if (!disposed) enrolledSessionIds = next;
   }
 
   return { identity, store, configured: Boolean(store), dispose() { disposed = true; },
     get enrolledSessionIds() { return [...enrolledSessionIds]; }, setEnrollment,
-    isEnrolled, perform, editMember, touch, touchMany, markOffline, refreshActivity };
+    isEnrolled, canReceive, perform, editMember, touch, touchMany, markOffline, refreshActivity };
 }
