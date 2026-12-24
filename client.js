@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@local/dsh-collab',
+  id: '@lzzdyyy/dsh-collab',
   factory(require) {
     const React = require('react');
     const h = React.createElement;

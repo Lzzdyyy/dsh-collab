@@ -14,7 +14,7 @@
 
 ```js
 import { randomBytes } from 'node:crypto';
-import { createLoopbackHintReceiver, notifyLoopbackHint } from '@local/dsh-collab/transport';
+import { createLoopbackHintReceiver, notifyLoopbackHint } from '@lzzdyyy/dsh-collab/transport';
 
 // Provision this through a trusted Host-only channel, not through agent tools.
 const token = randomBytes(32).toString('hex');

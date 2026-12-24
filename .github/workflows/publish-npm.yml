@@ -1,0 +1,195 @@
+name: Release and publish to npm
+run-name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version }} · ${{ inputs.dry_run && 'check only' || 'release' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'On main: new version without v, e.g. 1.2.0 or 1.2.0-rc.1. Leave blank on a tag.'
+        type: string
+      channel:
+        description: 'On main: latest = stable, next = preview'
+        type: choice
+        options: [latest, next]
+      notes:
+        description: 'On main: changelog / release notes. Use \n for line breaks.'
+        type: string
+      dry_run:
+        description: 'Validate only: do not push, create a release or publish'
+        type: boolean
+        default: false
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+concurrency:
+  group: dsh-collab-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'Lzzdyyy/dsh-collab' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')
+    strategy:
+      fail-fast: false
+      matrix:
+        dsh: ['0.3.0-rc.1', '0.4.0-alpha.1']
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Prepare prospective release on main
+        if: github.ref_type == 'branch'
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          NOTES: ${{ inputs.notes }}
+        run: node scripts/release.mjs prepare
+      - name: Check tag, branch ancestry, notes and release type
+        if: github.ref_type == 'tag'
+        run: |
+          node scripts/release.mjs check-tag "$RUNNER_TEMP/notes.md"
+          git merge-base --is-ancestor HEAD origin/main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")"
+      - name: Check exact public tarball
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund npm@12.2.3
+          npm pack --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          node scripts/release.mjs check-pack "$RUNNER_TEMP/pack.json"
+      - name: Run regression and real DSH runtime tests
+        env:
+          DSH_TEST_VERSION: ${{ matrix.dsh }}
+          DSH_INSTALL_DIR: ${{ runner.temp }}/runtime/node_modules/@deepseek-ai/dsh
+          DSH_COLLAB_BENCH: '1'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/runtime" --ignore-scripts --no-audit --no-fund --no-save "@deepseek-ai/dsh@$DSH_TEST_VERSION"
+          node --test --test-concurrency=2 'test/*.test.js'
+
+  tag:
+    if: github.ref == 'refs/heads/main' && !inputs.dry_run
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - id: prepare
+        env:
+          VERSION: ${{ inputs.version }}
+          CHANNEL: ${{ inputs.channel }}
+          NOTES: ${{ inputs.notes }}
+        run: node scripts/release.mjs prepare
+      - name: Atomically push main and new tag, then run on that exact commit
+        env:
+          TAG: ${{ steps.prepare.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git rev-parse origin/main)" = "$GITHUB_SHA"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -- package.json CHANGELOG.md
+          git commit -m "Release $TAG"
+          git tag "$TAG"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$TAG"
+          # GITHUB_TOKEN pushes don't trigger other workflows. Dispatch on the new SHA for accurate provenance.
+          gh workflow run publish-npm.yml --ref "$TAG" -f dry_run=false
+          echo "Follow the **$TAG** run in [Actions]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/workflows/publish-npm.yml) for npm publication." >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    needs: verify
+    if: github.ref_type == 'tag' && !inputs.dry_run
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      file: ${{ steps.pack.outputs.file }}
+      digest: ${{ steps.pack.outputs.sha256 }}
+      dist: ${{ steps.tag.outputs.dist }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - id: tag
+        run: node scripts/release.mjs check-tag "$RUNNER_TEMP/notes.md"
+      - id: pack
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund npm@12.2.3
+          npm pack --ignore-scripts --json > "$RUNNER_TEMP/pack.json"
+          node scripts/release.mjs check-pack "$RUNNER_TEMP/pack.json"
+      - name: Publish or verify matching GitHub Release and asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          FILE: ${{ steps.pack.outputs.file }}
+          DIST: ${{ steps.tag.outputs.dist }}
+        run: |
+          preview=false
+          if [[ "$DIST" == next ]]; then preview=true; fi
+          if ! gh release view "$TAG" --json tagName >/dev/null; then
+            test "$GITHUB_EVENT_NAME" = workflow_dispatch
+            gh release create "$TAG" --draft --verify-tag --title "DSH Collab $TAG" --notes-file "$RUNNER_TEMP/notes.md" --prerelease="$preview"
+          fi
+          info=$(gh release view "$TAG" --json isDraft,isPrerelease,assets)
+          test "$(jq -r .isPrerelease <<< "$info")" = "$preview"
+          if jq -e --arg n "$FILE" '.assets | any(.name == $n)' <<< "$info" >/dev/null; then
+            gh release download "$TAG" -p "$FILE" -D "$RUNNER_TEMP/existing"
+            cmp "$FILE" "$RUNNER_TEMP/existing/$FILE"
+          else
+            gh release upload "$TAG" "$FILE"
+          fi
+          if [[ $(jq -r .isDraft <<< "$info") == true ]]; then
+            gh release edit "$TAG" --draft=false
+          fi
+
+  npm:
+    needs: github-release
+    concurrency:
+      group: dsh-collab-npm-writer
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    env:
+      FILE: ${{ needs.github-release.outputs.file }}
+      DIGEST: ${{ needs.github-release.outputs.digest }}
+      DIST: ${{ needs.github-release.outputs.dist }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.24.0'
+          package-manager-cache: false
+      - name: Download and verify the exact release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -p "$FILE"
+          echo "$DIGEST  $FILE" | sha256sum -c -
+      - name: Publish via trusted publisher, then verify registry bytes
+        run: |
+          npm install --global --ignore-scripts --no-audit --no-fund npm@12.2.3
+          node scripts/registry.mjs "$FILE" "$DIST"
