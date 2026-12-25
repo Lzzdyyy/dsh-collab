@@ -25,7 +25,7 @@
 
 ## 安装
 
-**[插件 1.1.0 · 下载与更新说明](https://github.com/Lzzdyyy/dsh-collab/releases/tag/v1.1.0)** · [兼容范围](package.json)：DSH `0.3.x`（从 `0.3.0-alpha.1` 起）至 `0.4.0`，含这一区间内已发布的预发布版。验证本插件时，DSH `0.4.0` 正式版尚未发布，未做该正式版的实测。
+**[最新正式版 · 下载与更新说明](https://github.com/Lzzdyyy/dsh-collab/releases/latest)** · [兼容范围](package.json)：DSH `0.3.x`（从 `0.3.0-alpha.1` 起）至 `0.4.0`，含这一区间内已发布的预发布版。验证本插件时，DSH `0.4.0` 正式版尚未发布，未做该正式版的实测。
 
 准备两个配置各自可写的 DSH Host，以下称 **A（开发）** 和 **B（审查）**。两个浏览器标签页如果连到同一个 Host，仍是同一个实例。两端都需要加载同版插件。
 
@@ -37,10 +37,10 @@
 - **DSH CLI**：如已安装 `dsh` 和 `pnpm`，在每个实例自己的启动环境中执行下面的命令，按实际情况替换 `web`。无需先克隆仓库或执行 `npm install -g`。
 
 ```sh
-dsh plugin --profile web add @lzzdyyy/dsh-collab@latest
+dsh plugin --profile web add "@lzzdyyy/dsh-collab@latest"
 ```
 
-要让各端固定在首个 npm 版本，把 `@latest` 换成 `@1.1.0`。更新时先备份，再到各端的插件管理页更新同一个包，按提示重载或重启并刷新网页，核对版本和「设置 → 多agent团队」。发布新版不会自动修改你已安装的实例。
+`latest` 指向最新正式版。要固定版本，请在每一端指定同一个版本号，例如 `@lzzdyyy/dsh-collab@1.1.1`。更新时先备份，再到各端的插件管理页更新同一个包，按提示重载或重启并刷新网页，核对版本和「设置 → 多agent团队」。发布新版不会自动修改你已安装的实例。
 
 > **从本地版迁移**：原 `@local/dsh-collab` 和 npm 版共用插件入口，不能在同一 profile 同时启用。原安装可继续使用。要切换时，先备份各端配置和团队数据，记下目录、实例 ID 和入队会话，暂停协作，移除旧插件后安装 npm 版，再核对原有连接、权限和会话。不要删除团队目录。
 
@@ -64,19 +64,19 @@ dsh plugin --profile web add ./dsh-collab
 <details>
 <summary>还没有两个实例？用两个 PowerShell 窗口分别启动独立的 Web 环境</summary>
 
-两个窗口均从上面克隆目录的上一级开始。以下示例使用两个新的配置目录，不沿用日常环境里的模型设置。若已在这些环境安装插件，跳过对应的 `add` 命令。
+下面直接从 npm 安装，无需克隆。示例使用两个新的配置目录，不沿用日常环境里的模型设置。若已在这些环境安装插件，跳过对应的 `add` 命令。
 
 ```powershell
 # 窗口 A
 $env:DSH_HOME = Join-Path $HOME '.dsh-demo-a'
-dsh plugin --profile web add ./dsh-collab
+dsh plugin --profile web add "@lzzdyyy/dsh-collab@latest"
 dsh web --port 0
 ```
 
 ```powershell
 # 窗口 B
 $env:DSH_HOME = Join-Path $HOME '.dsh-demo-b'
-dsh plugin --profile web add ./dsh-collab
+dsh plugin --profile web add "@lzzdyyy/dsh-collab@latest"
 dsh web --port 0
 ```
 
