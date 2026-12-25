@@ -38,6 +38,16 @@ async function metadata() {
   return response.json();
 }
 
+// npm accepted 1.1.1 about 126 s before it was publicly readable. Never retry
+// the publish: only repeat the public reads, with at most 300 s of backoff.
+export async function waitForRegistry(check, sleep = delay) {
+  for (let attempt = 0; attempt <= 13; attempt++) {
+    if (attempt) await sleep(1000 * Math.min(2 ** attempt, 30));
+    if (await check()) return;
+  }
+  throw new Error('Version not visible on npm yet. Inspect registry before retrying on the same tag.');
+}
+
 async function main([file, dist, mode]) {
   const version = JSON.parse(readFileSync('package.json')).version;
   assert.equal(file, `lzzdyyy-dsh-collab-${version}.tgz`);
@@ -50,22 +60,20 @@ async function main([file, dist, mode]) {
     assert(process.env.ACTIONS_ID_TOKEN_REQUEST_URL, 'Expected a GitHub Actions OIDC job');
     execFileSync('npm', ['publish', `./${file}`, '--ignore-scripts', '--provenance', '--access=public', `--tag=${dist}`, `--registry=${registry}`], { stdio: 'inherit' });
   }
-  // Never retry a write: only poll for public registry propagation.
-  for (let retry = 0; retry <= 7; retry++) {
-    if (retry) await delay(2000 * retry);
+  await waitForRegistry(async () => {
     const data = await metadata();
     const entry = data?.versions[version];
-    if (!entry || (action === 'publish' && data['dist-tags'][dist] !== version)) continue;
+    if (!entry) return false;
     assert.equal(entry.dist.integrity, expected);
+    if (action === 'publish' && data['dist-tags'][dist] !== version) return false;
     const target = new URL(entry.dist.tarball);
     assert.equal(target.origin, new URL(registry).origin);
     const res = await get(target);
-    if (res.status === 404) continue;
+    if (res.status === 404) return false;
     assert(res.ok, `Tarball HTTP ${res.status}`);
     assert.equal(integrity(Buffer.from(await res.arrayBuffer())), expected);
-    console.log(`${name}@${version}: verified registry metadata and downloaded tarball (${action})`);
-    return;
-  }
-  throw new Error('Version not visible on npm yet. Inspect registry before retrying on the same tag.');
+    return true;
+  });
+  console.log(`${name}@${version}: verified registry metadata and downloaded tarball (${action})`);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main(process.argv.slice(2));

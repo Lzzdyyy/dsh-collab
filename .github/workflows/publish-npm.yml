@@ -170,7 +170,7 @@ jobs:
       contents: read
       id-token: write
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 10
     env:
       FILE: ${{ needs.github-release.outputs.file }}
       DIGEST: ${{ needs.github-release.outputs.digest }}

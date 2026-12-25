@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { name, newer, parse, prepare } from '../scripts/release.mjs';
-import { decide } from '../scripts/registry.mjs';
+import { decide, waitForRegistry } from '../scripts/registry.mjs';
 
 const read = path => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
@@ -39,4 +39,18 @@ test('npm synchronizer refuses conflicts and rollbacks, but allows matching immu
   assert.equal(decide(data, '1.2.0-rc.2', 'next', 'new'), 'publish');
   assert.equal(decide(data, '1.2.0', 'latest', 'new'), 'publish');
   for (const args of [['1.0.0', 'latest'], ['1.0.1', 'latest'], ['1.2.0-beta.2', 'next'], ['1.2.0-rc.2', 'latest']]) assert.throws(() => decide(data, ...args, 'wrong'));
+});
+
+test('registry propagation: tolerate the 126 s observed for 1.1.1, bound waits and fail fast on conflicts', async () => {
+  let elapsed = 0;
+  const sleep = async ms => { elapsed += ms; };
+  await waitForRegistry(async () => elapsed >= 126000, sleep);
+  assert.equal(elapsed, 150000);
+  elapsed = 0;
+  await assert.rejects(waitForRegistry(async () => false, sleep), /not visible/);
+  assert.equal(elapsed, 300000);
+  elapsed = 0;
+  await waitForRegistry(async () => true, sleep);
+  await assert.rejects(waitForRegistry(async () => { throw new Error('digest mismatch'); }, sleep), /digest mismatch/);
+  assert.equal(elapsed, 0);
 });
