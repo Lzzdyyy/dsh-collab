@@ -29,13 +29,28 @@
 
 准备两个配置各自可写的 DSH Host，以下称 **A（开发）** 和 **B（审查）**。两个浏览器标签页如果连到同一个 Host，仍是同一个实例。两端都需要加载同版插件。
 
-### 方式一：从界面安装
+### 推荐：从 npm 安装
+
+公开包：[**@lzzdyyy/dsh-collab**](https://www.npmjs.com/package/@lzzdyyy/dsh-collab)（注意保留 `@lzzdyyy/`，无作用域的 `dsh-collab` 不是本项目）。
+
+- **DSH 界面**：打开 **插件 → 添加插件 → 安装第三方插件**，在「包名或地址」填 `@lzzdyyy/dsh-collab@latest`，确认来源并安装、启用 **DSH 协作**。
+- **DSH CLI**：如已安装 `dsh` 和 `pnpm`，在每个实例自己的启动环境中执行下面的命令，按实际情况替换 `web`。无需先克隆仓库或执行 `npm install -g`。
+
+```sh
+dsh plugin --profile web add @lzzdyyy/dsh-collab@latest
+```
+
+要让各端固定在首个 npm 版本，把 `@latest` 换成 `@1.1.0`。更新时先备份，再到各端的插件管理页更新同一个包，按提示重载或重启并刷新网页，核对版本和「设置 → 多agent团队」。发布新版不会自动修改你已安装的实例。
+
+> **从本地版迁移**：原 `@local/dsh-collab` 和 npm 版共用插件入口，不能在同一 profile 同时启用。原安装可继续使用。要切换时，先备份各端配置和团队数据，记下目录、实例 ID 和入队会话，暂停协作，移除旧插件后安装 npm 版，再核对原有连接、权限和会话。不要删除团队目录。
+
+### 备选：从本地源码安装（界面）
 
 1. 在 GitHub 选择 **Code → Download ZIP** 并解压，或执行 `git clone https://github.com/Lzzdyyy/dsh-collab.git`。找到直接包含 `package.json` 和 `cordis.patch.yml` 的目录，保留在固定位置。无需安装项目依赖或构建。
 2. 在每个实例打开 **插件 → 添加插件 → 安装第三方插件**，在「包名或地址」填入上述目录的绝对路径，确认来源后安装并启用 **DSH 协作**。
 3. 按 DSH 的生效提示操作；若提示重启，重启对应 Host。刷新页面，确认两端的「设置」中都有「多agent团队」。
 
-### 方式二：使用 DSH CLI
+### 备选：从本地源码安装（DSH CLI）
 
 已安装 `dsh` 和 `pnpm` 的用户，可在对应实例的启动环境中执行。以下以 `web` profile 为例，在克隆目录的**上一级**运行：
 
